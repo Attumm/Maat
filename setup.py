@@ -12,8 +12,7 @@ setup(
     version='3.1.0',
     license='MIT',
 
-    py_modules=['maat'],
-    packages=['maat'],
+    packages=['maat', 'maat.adaptors'],
 
     platforms=['any'],
 
