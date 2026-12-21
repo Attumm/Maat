@@ -9,11 +9,10 @@ setup(
     name='Maat',
     author='Melvin Bijman',
     author_email='bijman.m.m@gmail.com',
-    version='3.0.8',
+    version='3.1.0',
     license='MIT',
 
-    py_modules=['maat'],
-    packages=['maat'],
+    packages=['maat', 'maat.adaptors'],
 
     platforms=['any'],
 

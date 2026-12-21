@@ -148,6 +148,50 @@ Below is an example showcasing nesting. For example with very deep nesting [here
 }
 ```
 
+### Plain Python Class Schemas (`ClassAdaptor`)
+You can also define validation schemas using standard Python classes and type hints — with zero base-class inheritance — and compile them once at startup into a pure Maat `counter_dict`:
+
+```python
+from typing import List, Optional
+from uuid import UUID
+from maat import ClassAdaptor, compile_class
+
+
+class Address:
+    city: str = {'min_length': 1, 'max_length': 64}
+    house_number: int = {'min_amount': 1}
+
+
+class User:
+    id: int = {'min_amount': 1}
+    uid: UUID
+    name: str = {'min_length': 1, 'max_length': 35, 'regex': r'(\w+ )(\w+)'}
+    role: str = 'member'
+    nickname: Optional[str] = None
+    tags: List[str] = {'optional': True}
+    address: Address
+
+
+# Compile once at startup
+counter_dict = compile_class(User)
+user_adaptor = ClassAdaptor(User)
+
+raw = {
+    'id': 23,
+    'uid': 'c9bf9e57-1685-4c89-bafb-ff5af830be8a',
+    'name': 'John Doe',
+    'address': {'city': 'Amsterdam', 'house_number': 42},
+}
+
+# Fast dict -> dict validation (zero object allocation)
+validated_dict = user_adaptor.validate(raw)
+
+# Hydrate plain Python instances via __dict__ (and unwrap back to dict)
+user = user_adaptor.to_instance(raw)
+assert user.address.city == 'Amsterdam'
+assert user_adaptor.to_dict(user) == validated_dict
+```
+
 
 ### Extending Maat with custom validation
 Maat's flexibility facilitates the creation of custom validation functions tailored to specific needs. The library can be extended with new data types and validation rules according to the project requirements. In the following example, a custom validation function is implemented and integrated for datetime strings in Maat.
