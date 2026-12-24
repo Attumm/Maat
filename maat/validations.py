@@ -106,7 +106,7 @@ def uuid_validation(val, key=None, *args, **kwargs):
     try:
         _ = UUID(val, version=4)
     except (ValueError, AttributeError, TypeError):
-        raise Invalid('key: "{key}" contains invalid item "{val}": invalid UUID4')
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": invalid UUID4')
 
     return val
 
