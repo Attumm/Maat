@@ -1,0 +1,104 @@
+name: Build and Upload to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish built package to PyPI'
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, 'v*-pre-release' ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check package version consistency and tag match
+        run: |
+          pkg_ver=$(python -c "from maat.version import VERSION; print(VERSION)")
+          setup_ver=$(python setup.py --version)
+          test "$pkg_ver" = "$setup_ver"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            test "$GITHUB_REF_NAME" = "v$pkg_ver"
+          fi
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip "setuptools<82" build twine
+          pip install -r test-requirements.txt
+
+      - name: Run quality checks
+        run: |
+          pylama maat/* tests/test_readme.py -i E501
+          coverage run -m unittest discover
+          coverage report --fail-under=100
+
+      - name: Build package and run wheel smoke test
+        run: |
+          python -m build
+          python -m twine check dist/*
+          python -m venv /tmp/maat_smoke_venv
+          /tmp/maat_smoke_venv/bin/pip install dist/*.whl
+          (cd /tmp && /tmp/maat_smoke_venv/bin/python -c "import maat; assert maat.validate_class({'x': 1}, type('S', (), {'__annotations__': {'x': int}})) == {'x': 1}")
+
+      - name: Store distribution packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          retention-days: 7
+
+  publish-to-pypi:
+    needs: [build-and-test]
+    if: >-
+      !cancelled() && needs.build-and-test.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish == true))
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution packages
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Detect PyPI token secret
+        id: auth_mode
+        env:
+          PYPI_TOKEN_CANDIDATE: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [[ -n "$PYPI_TOKEN_CANDIDATE" ]]; then
+            echo "use_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to PyPI with API token
+        if: steps.auth_mode.outputs.use_token == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+      - name: Publish to PyPI with Trusted Publishing (OIDC)
+        if: steps.auth_mode.outputs.use_token == 'false'
+        uses: pypa/gh-action-pypi-publish@release/v1
