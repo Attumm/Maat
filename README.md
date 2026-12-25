@@ -4,336 +4,904 @@
 [![Downloads](https://static.pepy.tech/badge/maat/month)](https://pepy.tech/project/maat)
 [![codecov](https://codecov.io/gh/Attumm/Maat/graph/badge.svg?token=CORUIP41EU)](https://codecov.io/gh/Attumm/Maat)
 
+Maat is an extensible transformation and validation library for Python, designed with simplicity and readability in mind, capable of handling corner cases, deeply nested data, plain Python classes, and encrypted data with remarkable speed. The project is named after the ancient Egyptian goddess [Maat](https://en.wikipedia.org/wiki/Maat), who weighed the heart on a feather scale in the *Book of the Dead*.
 
+Like Maat's scale, the library weighs an input dictionary against a counter-dictionary validation schema (`counter_dict`) to produce a new validated and optionally transformed dictionary, or hydrates plain Python classes and dataclasses directly with zero external runtime dependencies.
 
+Maat runs pure-stdlib `dict -> dict` validation in roughly 6 microseconds with zero object allocation, or compiles plain Python classes and `@dataclass` types (`frozen=True`, `slots=True`, `typing.Annotated`) once into a `WeakKeyDictionary` cache for direct `__dict__` and slot hydration without `BaseModel` inheritance or metaclasses. With a 215-line core, PEP 561 `py.typed` metadata, and zero runtime or C/Rust binary wheel dependencies, it installs cleanly in any sandbox, container, WASM, or serverless runtime and uses only native Python syntax that AI agents and engineers write without framework DSL drift.
 
-Maat is an extensible transformation and validation library for Python, designed with simplicity and readability in mind, capable of handling corner cases, nested data, and encrypted data with remarkable speed. The project is named after the ancient Egyptian god [Maat](https://en.wikipedia.org/wiki/Maat), who used a magical scale to weigh the heart as described in the Book of the Dead.
+## Key Features
 
-Similar to Maat's scale, this library offers dictionary-to-dictionary validation and transformation, as well as serialization by leveraging the validation schema. A new dictionary is created from two dictionaries, with each value in the dictionary to be validated passed through their respective validation and transformation functions. Maat accomplishes this without relying on external dependencies.
+* **Simplicity and Readability:** Validation schemas mirror the exact shape of the dictionaries they validate, making schemas intuitive to write, review, and maintain.
+* **Zero-Inheritance Classes and Dataclasses:** Define schemas with plain Python classes or any `@dataclass` (`validate_class`, `to_instance`, `to_dict`, `ClassAdapter`) using either PEP 593 `Annotated[int, {'min_amount': 1}]`, `field(default_factory=...)`, or `number: int = {'min_amount': 1}` — no `BaseModel` inheritance, no metaclasses, and optional zero-allocation `dict -> dict` validation.
+* **Encryption and Decryption Workflows:** Validate encrypted payloads in flight (`pre_transform` -> validate -> `transform`) so sensitive fields remain encrypted at rest and after validation.
+* **Deep Nesting:** Nested dicts, typed lists, lists of dicts, and associative maps are first-class citizens up to Python's recursion limit.
+* **Zero Dependencies:** Core Maat uses only the Python standard library (`test-requirements.txt` is used exclusively for the test suite).
+* **Top-Tier Performance:** Ranked fastest among popular Python validation libraries in Pydantic's open-source benchmark suite.
 
-Maat key features:
-
-* Simplicity and Intuitiveness: Maat's validation schema is straightforward and easy to understand, promoting maintainability and ease of use.
-* Encryption and Decryption: Maat supports validation on encrypted data, helping to maintain data privacy and adhere to data protection regulations.
-* Deep Nesting: The library proficiently manages nested data structures, ensuring efficient validation for complex data requirements.
-* Zero Dependencies: Maat relies on no external packages for its core functionality. The packages listed in test-packages.txt are only used for testing purposes.
-* Performance: Pydantic's benchmarks indicate Maat as the top-performing library among popular validation libraries.
-
-Maat's combination of capabilities, including encryption and decryption, nesting, and exceptional performance, makes it a fitting choice for projects requiring a versatile data validation and transformation solution.
-
-The simplicity and readability of Maat's validation schema contribute to the stability of its implementations in projects. New developers can quickly understand and work with the validation schema, making it an ideal choice for projects that value maintainability and ease of collaboration.
-
-
-```python
-input_dic = {
-    "number": 123,
-    "street": "John Doe Street",
-}
-
-validation = {
-    "number": {"type": "int", "min_amount": 1},
-    "street": {"type": "str", "min_length": 5, "max_length": 99},
-}
-```
-
-## Examples
-Maat is designed with intuitiveness and simplicity in mind, making it accessible for developers who are familiar with dictionaries. The structure of Maat's validation schema corresponds closely to the data being validated, contributing to the ease of understanding and reducing the learning curve. This example demonstrates the intuitive nature of Maat's validation schema:
-
-This example validates that the name in the input dictionary is of type str and is either "John Doe" or "Jane Doe". Maat throws an Invalid exception when validation fails due to its fail-fast policy.
-
-```python
-    >>> from maat import validate
-    >>> user = {"name": "John Doe"}
-    >>> user_validation = {"name": {"type": "str", "choices": ["John Doe", "Jane Doe"]}}
-    >>> validate(user, user_validation)
-    {"name": "John Doe"}
-    
-    >>> validate({"name": "peter pan"}, user_validation)
-    Traceback (most recent call last):
-    maat.validation.Invalid: key: "name" contains invalid item "peter pan": not in valid choices ["John Doe", "Jane Doe"]
-    
-    >>> validate({"name": 42}, user_validation)
-    Traceback (most recent call last)
-    maat.validation.Invalid: key: "name" contains invalid item "42" with type "int": not of type string
-    
-    >>>  validate({"user": "John Doe"}, user_validation)
-    Traceback (most recent call last)
-    maat.validation.Invalid: invalid keys: user :expected keys: name
-    
-    >>> validate({"name": "Jane Doe"}, user_validation)
-    {"name": "Jane Doe"}
-
-    >>> import maat
-    >>> @maat.protected(user_validation)
-        def create_user(name):
-            return f"created user {name}"
-
-    >>> create_user("peter pan")
-    Traceback (most recent call last):
-    maat.maat.Invalid: key: "name" contains invalid item "peter pan": not in valid choices ["John Doe", "Jane Doe"]
-
-    >>> create_user("John Doe")
-    "created user John Doe"
-```
-
-## Starting Point Example
-
-```python
-validation = {
-    "int   ": {"type": "int", "cast": True, "min_amount": 1, "max_amount": 150},
-    "float ": {"type": "float", "cast": True, "min_amount": 1, "max_amount": 150},
-    "list  ": {"type": "list", "min_amount": 1, "max_amount": 5, "skip_failed": True},
-    "dict  ": {"type": "dict", "min_amount": 1, "max_amount": 2, "key_regex": r"(\w+)"},
-    "string": {"type": "str", "cast": True, "min_length": 1,
-        "max_length": 12, "regex": r"(\w+ )(\w+)", "choices": ["John Doe", "Jane Doe"]
-    }
-}
-```
-
-#### Field Control
-Each field could be nullable, optional, default; they can be added to any field.
-For lists it's possible to skip failed items with skip_failed.
-```python
->>> input_dic = {"str   ": None}
->>> validation = {
-	"int   ": {"type": "int", "min_amount": 1, "default": 42},
-	"float ": {"type": "float", "optional": True},
-	"str   ": {"type": "str", "nullable": True},
-}
->>> validate(input_dic, validation)
-{
-    "int   ": 42,
-    "str   ": None
-}
-```
-#### Nesting
-Nesting data structures and fields are treated as first-class citizens, allowing for seamless validation and ensuring code correctness at any level. Maat efficiently handles nesting, with minimal performance impact, and supports a vast number of nesting levels. The limit is set by Python's recursion depth, which defaults to 1k. To increase the maximum nesting depth, you can adjust Python's recursion limit via sys.setrecursionlimit().
-Below is an example showcasing nesting. For example with very deep nesting [here](tests/test_corner_case.py)
-```python
->>> input_dic = {
-    "foo": {
-        "foo_bar": "John Doe Street",
-        "foo_baz": 123,
-    }
-}
->>> validation = {
-    "foo": {
-        "type": "dict",
-        "key_regex": r"\w+",
-        "nested": {
-            "foo_bar": {"type": "str", "min_length": 5, "max_length": 99},
-            "foo_baz": {"type": "int", "min_amount": 1},
-        }
-    }
-}
-```
-
-#### Nesting of Dicts
-```python
->>> input = {
-    'foobar': [
-        {'name': 'John Doe', 'points': 22},
-        {'name': 'Jane Doe', 'points': 23},
-        {'name': 'willo wanka', 'points': 42},
-    ]
-}
->>> validation = {
-    'foobar': {
-        'type': 'list_dicts',
-        'nested': {
-            'name': {'type': 'str'},
-            'points': {'type': 'int'},
-        }
-    }
-}
-```
-
-### Plain Python Class Schemas (`ClassAdaptor`)
-You can also define validation schemas using standard Python classes and type hints — with zero base-class inheritance — and compile them once at startup into a pure Maat `counter_dict`:
-
-```python
-from typing import List, Optional
-from uuid import UUID
-from maat import ClassAdaptor, compile_class
-
-
-class Address:
-    city: str = {'min_length': 1, 'max_length': 64}
-    house_number: int = {'min_amount': 1}
-
-
-class User:
-    id: int = {'min_amount': 1}
-    uid: UUID
-    name: str = {'min_length': 1, 'max_length': 35, 'regex': r'(\w+ )(\w+)'}
-    role: str = 'member'
-    nickname: Optional[str] = None
-    tags: List[str] = {'optional': True}
-    address: Address
-
-
-# Compile once at startup
-counter_dict = compile_class(User)
-user_adaptor = ClassAdaptor(User)
-
-raw = {
-    'id': 23,
-    'uid': 'c9bf9e57-1685-4c89-bafb-ff5af830be8a',
-    'name': 'John Doe',
-    'address': {'city': 'Amsterdam', 'house_number': 42},
-}
-
-# Fast dict -> dict validation (zero object allocation)
-validated_dict = user_adaptor.validate(raw)
-
-# Hydrate plain Python instances via __dict__ (and unwrap back to dict)
-user = user_adaptor.to_instance(raw)
-assert user.address.city == 'Amsterdam'
-assert user_adaptor.to_dict(user) == validated_dict
-```
-
-
-### Extending Maat with custom validation
-Maat's flexibility facilitates the creation of custom validation functions tailored to specific needs. The library can be extended with new data types and validation rules according to the project requirements. In the following example, a custom validation function is implemented and integrated for datetime strings in Maat.
-Additionally, creating specific types for business logic, such as "valid_address," is also possible. For a relevant example, refer to [here](tests/tests.py#L714).
-```python
->>> from maat import types
-
-
->>> def datetime_parse(val, key, formats="%Y-%m-%dT%H:%M:%S.%f", *args, **kwargs):
-    """Parse datetime string 'val' in ISO format and return a datetime object, raise Invalid exception on error."""
-    try:
-        return datetime.strptime(val, formats)
-    except Exception as e:
-        raise Invalid(f'key: "{key}" contains invalid item')
-
->>> types['custom_datetime'] = datetime_parse
-
->>> input = {
-    "created": "2022-01-28T15:01:46.0000",
-}
-
-
->>> validation = {
-    "created": {
-        "type": "custom_datetime",
-    }   
-}
-
->>> validate(input, validation)
-{'created': datetime.datetime(2022, 1, 28, 15, 1, 46)}
-
-```
-
-
-### Secure Validation with Encryption and Decryption
-
-Maat enables secure validation on encrypted data, ensuring both data privacy and flexibility in the validation process. This powerful feature allows you to maintain encrypted data throughout the validation process by decrypting it only for validation purposes and re-encrypting it afterward.
-##### Integration and Usage
-
-The code snippet below illustrates the integration of encryption and decryption functions into Maat, using custom functions for encoding and decoding. These custom functions utilize AES encryption. For more information, refer to here.
-Following the integration, a series of tests demonstrate the usage of Maat to validate and transform incoming data, as well as securely validate pre-encrypted data.
-
-
-```python
-def encode(msg_text):
-    """
-    Encrypts a message using AES ECB mode with right-justified padding and encodes the result in base64.
-
-    Args:
-        msg_text (str): The plaintext message to be encrypted.
-
-    Returns:
-        str: The base64-encoded encrypted message.
-    """
-    secret_key = os.environ.get('secret', 'veryMuchSecret').encode('utf-8')
-    msg_text_bytes = msg_text.rjust(32).encode('utf-8')
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    encrypted_bytes = cipher.encrypt(msg_text_bytes)
-
-    return base64.b64encode(encrypted_bytes).decode('utf-8')
-
-
-def decode(encoded):
-    """
-    Decrypts a base64-encoded message encrypted using AES ECB mode and removes leading spaces.
-
-    Args:
-        encoded (str): The base64-encoded encrypted message.
-
-    Returns:
-        str: The decrypted message with leading spaces removed.
-    """
-    secret_key = os.environ.get('secret', 'veryMuchSecret').encode('utf-8')
-
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    encrypted_bytes = base64.b64decode(encoded)
-    decrypted_bytes = cipher.decrypt(encrypted_bytes)
-    decrypted_text = decrypted_bytes.decode('utf-8')
-
-    return decrypted_text.lstrip()
-
-
-import maat
-
-os.environ['secret'] = 'super super secret key'.rjust(32)
-maat.registered_transformation['encode'] = encode
-maat.registered_transformation['decode'] = decode
-
-# Example encode 
-test_input = {
-    'name': 'John Doe',
-    'address': 'John Doe Street',
-}
-counter_dict = {
-    'name': {
-        'type': 'str', 'regex': 'John Doe', 'transform': 'encode'
-    },
-    'address': {
-        'type': 'str', 'regex': 'John Doe Street', 'transform': 'encode'
-    },
-}
-
-validated_items = maat.scale(test_input, counter_dict)
-
-
-# Example validation on encrypted data
-test_input = {
-    'name': 'LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=',
-    'address': 'LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=',
-}
-
-counter_dict = {
-    'name': {
-        'type': 'str', 'regex': 'John Doe',
-        'pre_transform': 'decode', 'transform': 'encode'
-    },
-    'address': {
-        'type': 'str', 'regex': 'John Doe Street',
-        'pre_transform': 'decode', 'transform': 'encode'
-    },
-}
-validated_items = maat.scale(test_input, counter_dict)
-```
-
-
-#### Benefits
-
-This approach enables validation of encrypted data while keeping it encrypted, or performing validation and serialization on encrypted data, thereby ensuring data confidentiality and adherence to data protection regulations.
-
+---
 
 ## Installation
+
 ```sh
 pip install maat
 ```
 
+---
+
+## Choose Your Style: Dictionary Schemas or Plain Python Classes
+
+Maat gives you two interchangeable ways to define schemas over the exact same validation engine — pick whichever fits your project (or mix both):
+
+* **[Dictionary Schemas (`validate` and `scale`)](#1-quickstart-validate-and-fail-fast-invalid)** — Define schemas as plain Python dictionaries matching your data shape directly.
+* **[Plain Classes and Dataclasses (`validate_class`, `to_instance`, `to_dict`)](#7-plain-python-class-and-dataclass-schemas)** — Define schemas with standard Python classes or any `@dataclass` (zero base-class inheritance), compiled once on first use and cached automatically in a `WeakKeyDictionary`.
+
+### Style 1: Dictionary Schema ([Full Guide](#1-quickstart-validate-and-fail-fast-invalid))
+
+```python
+from maat import validate
+
+raw = {
+    "number": 123,
+    "street": "John Doe Street",
+}
+
+address_schema = {
+    "number": {"type": "int", "min_amount": 1},
+    "street": {"type": "str", "min_length": 5, "max_length": 99},
+}
+
+validated = validate(raw, address_schema)
+assert validated == {"number": 123, "street": "John Doe Street"}
+```
+
+### Style 2: Plain Class or Dataclass Schema ([Full Guide](#7-plain-python-class-and-dataclass-schemas))
+
+```python
+from dataclasses import field
+from maat import to_dict, to_instance, validate_class
+
+
+class Address:
+    number: int = {"min_amount": 1}
+    street: str = {"min_length": 5, "max_length": 99}
+    meta: dict = field(default_factory=dict)  # no {'default': {}} wrapper needed
+
+
+raw = {"number": 123, "street": "John Doe Street"}
+
+# 1. Fast dict -> dict validation (compiled once and cached; zero object allocation)
+validated = validate_class(raw, Address)
+assert validated == {"number": 123, "street": "John Doe Street", "meta": {}}
+
+# 2. Hydrate an Address instance in 1 line, and unwrap back automatically
+address = to_instance(raw, Address)
+assert address.street == "John Doe Street"
+assert address.meta == {}
+assert to_dict(address) == validated
+```
+
+---
+
+## 1. Quickstart (`validate` and Fail-Fast `Invalid`)
+
+`validate(input_dict, counter_dict)` validates an input dictionary against a schema and returns a new validated dictionary. Maat follows a **fail-fast** policy and raises `maat.Invalid` immediately when a value, type, or key is invalid.
+
+```python
+from maat import Invalid, validate
+
+user_schema = {
+    "name": {"type": "str", "choices": ["John Doe", "Jane Doe"]},
+    "street": {"type": "str", "min_length": 5, "max_length": 99},
+    "number": {"type": "int", "min_amount": 1},
+}
+
+# Valid input returns a new validated dictionary
+valid_user = validate(
+    {"name": "John Doe", "street": "John Doe Street", "number": 123},
+    user_schema,
+)
+assert valid_user == {
+    "name": "John Doe",
+    "street": "John Doe Street",
+    "number": 123,
+}
+
+# 1. Disallowed choice
+try:
+    validate({"name": "Peter Pan", "street": "Main Street", "number": 1}, user_schema)
+except Invalid as exc:
+    assert str(exc) == (
+        'key: "name" contains invalid item "Peter Pan": '
+        "not in valid choices ['John Doe', 'Jane Doe']"
+    )
+
+# 2. Wrong type
+try:
+    validate({"name": 42, "street": "Main Street", "number": 1}, user_schema)
+except Invalid as exc:
+    assert str(exc) == 'key: "name" contains invalid item "42" with type "int": not of type string'
+
+# 3. Unknown extra key
+try:
+    validate({"user": "John Doe"}, user_schema)
+except Invalid as exc:
+    assert str(exc) == "invalid keys: user :expected keys: name, street, number"
+
+# 4. Missing required key
+try:
+    validate({"name": "Jane Doe", "street": "Main Street"}, user_schema)
+except Invalid as exc:
+    assert str(exc) == 'key:"number" is not set'
+```
+
+---
+
+## 2. Built-in Types and Constraints Reference
+
+### Built-in Types
+
+| Type | Python Input | Supported Validator Constraints |
+| --- | --- | --- |
+| `'str'` | `str` | `min_length`, `max_length`, `regex`, `choices`, `cast` |
+| `'int'` | `int` | `min_amount`, `max_amount`, `cast` |
+| `'float'` | `float` (rejects `NaN`) | `min_amount`, `max_amount`, `cast` |
+| `'uuid'` | `str` (valid UUIDv4) | *(validates UUID version 4 format)* |
+| `'list'` | `list` | `min_amount`, `max_amount`, plus optional `nested`, `skip_failed`, `empty_list` |
+| `'dict'` | `dict` | `min_amount`, `max_amount`, `key_regex`, plus optional `nested` |
+| `'list_dicts'` | `list` of `dict` | `min_amount`, `max_amount`, `nested` (dict schema), `skip_failed` |
+| `'aso_array'` | `dict` mapping dynamic keys to `dict` | `min_amount`, `max_amount`, `key_regex`, `nested` (dict schema) |
+
+### Starting Point Example
+
+Copy and adapt this self-contained template covering all built-in types and constraint options:
+
+```python
+from maat import validate
+
+starting_schema = {
+    "name": {
+        "type": "str",
+        "cast": True,
+        "min_length": 1,
+        "max_length": 12,
+        "regex": r"(\w+ )(\w+)",
+        "choices": ["John Doe", "Jane Doe"],
+    },
+    "age": {"type": "int", "cast": True, "min_amount": 1, "max_amount": 150},
+    "score": {"type": "float", "cast": True, "min_amount": 1, "max_amount": 150},
+    "request_id": {"type": "uuid"},
+    "items": {"type": "list", "min_amount": 1, "max_amount": 5},
+    "metadata": {"type": "dict", "min_amount": 1, "max_amount": 2, "key_regex": r"^[a-z_]+$"},
+    "members": {
+        "type": "list_dicts",
+        "min_amount": 1,
+        "nested": {
+            "handle": {"type": "str", "min_length": 2},
+            "points": {"type": "int", "min_amount": 0},
+        },
+    },
+    "regions": {
+        "type": "aso_array",
+        "key_regex": r"^[a-z]{2}$",
+        "nested": {
+            "city": {"type": "str", "min_length": 2},
+        },
+    },
+}
+
+payload = {
+    "name": "John Doe",
+    "age": "33",
+    "score": "98.5",
+    "request_id": "c9bf9e57-1685-4c89-bafb-ff5af830be8a",
+    "items": ["alpha", "beta"],
+    "metadata": {"env": "prod", "tier": "core"},
+    "members": [{"handle": "jdoe", "points": 42}],
+    "regions": {"nl": {"city": "Amsterdam"}},
+}
+
+result = validate(payload, starting_schema)
+assert result["age"] == 33
+assert result["score"] == 98.5
+assert result["regions"]["nl"]["city"] == "Amsterdam"
+```
+
+---
+
+## 3. Field Control (`default`, `optional`, `nullable`, `skip_failed`, `empty_list`)
+
+Every field in a Maat schema can control missing, `None`, and invalid list elements:
+
+* **`'default': <value>`** — Supplies `<value>` when the key is omitted from the input dictionary.
+* **`'optional': True`** — Allows the key to be omitted without inserting it into the output dictionary.
+* **`'nullable': True`** — Allows an explicitly provided `None` value (`{'field': None}`). Combine `'optional': True` and `'nullable': True` when a field may be either omitted or `None`.
+* **`'skip_failed': True`** — On `'list'` (with `'nested'`) and `'list_dicts'`, silently drops elements that fail nested validation instead of raising `Invalid`.
+* **`'empty_list': <fallback>`** — On `'list'` (with `'nested'`), replaces an empty input list `[]` with `<fallback>` (defaults to `[]`).
+
+```python
+from maat import validate
+
+schema = {
+    "retries": {"type": "int", "min_amount": 1, "default": 3},
+    "timeout": {"type": "float", "optional": True},
+    "nickname": {"type": "str", "nullable": True},
+    "note": {"type": "str", "optional": True, "nullable": True},
+    "valid_ports": {
+        "type": "list",
+        "skip_failed": True,
+        "nested": {"type": "int", "min_amount": 1, "max_amount": 65535},
+    },
+    "tags": {
+        "type": "list",
+        "empty_list": ["untagged"],
+        "nested": {"type": "str", "min_length": 1},
+    },
+}
+
+validated = validate(
+    {
+        "nickname": None,
+        "valid_ports": [80, -5, "bad", 443, 99999],
+        "tags": [],
+    },
+    schema,
+)
+
+assert validated == {
+    "retries": 3,                 # populated from 'default'
+    "nickname": None,             # allowed by 'nullable'
+    "valid_ports": [80, 443],     # invalid items filtered by 'skip_failed'
+    "tags": ["untagged"],         # [] replaced by 'empty_list'
+}
+assert "timeout" not in validated
+assert "note" not in validated
+```
+
+---
+
+## 4. Nesting and Collection Shapes
+
+Maat treats nested data structures as first-class citizens across four composable container shapes:
+
+1. **Nested dictionary (`'type': 'dict'` + `'nested'`)** — Fixed schema for an embedded dictionary.
+2. **Typed scalar list (`'type': 'list'` + `'nested'`)** — Validates every element in a list against a scalar validator spec.
+3. **List of dictionaries (`'type': 'list_dicts'` + `'nested'`)** — Validates each list element against a nested `counter_dict`.
+4. **Associative array (`'type': 'aso_array'` + `'nested'`)** — Validates dynamic dictionary keys (optionally constrained with `key_regex`) whose values all share a nested `counter_dict`.
+
+> **Deep Nesting:** Maat supports nesting up to Python's recursion limit (~1,000 levels by default, adjustable via `sys.setrecursionlimit()`). See [`tests/test_corner_case.py`](https://github.com/Attumm/Maat/blob/main/tests/test_corner_case.py) for 800+ level nesting benchmarks and tests.
+
+```python
+from maat import validate
+
+order_schema = {
+    # 1. Nested dictionary
+    "shipping": {
+        "type": "dict",
+        "key_regex": r"^\w+$",
+        "nested": {
+            "street": {"type": "str", "min_length": 5, "max_length": 99},
+            "number": {"type": "int", "min_amount": 1},
+        },
+    },
+    # 2. Typed scalar list
+    "coupons": {
+        "type": "list",
+        "nested": {"type": "str", "min_length": 3, "max_length": 16},
+    },
+    # 3. List of dictionaries
+    "line_items": {
+        "type": "list_dicts",
+        "min_amount": 1,
+        "nested": {
+            "sku": {"type": "str", "min_length": 2},
+            "qty": {"type": "int", "min_amount": 1},
+        },
+    },
+    # 4. Associative map (dynamic keys -> validated dict values)
+    "warehouses": {
+        "type": "aso_array",
+        "key_regex": r"^[A-Z]{2}$",
+        "nested": {
+            "city": {"type": "str", "min_length": 2},
+            "stock": {"type": "int", "min_amount": 0},
+        },
+    },
+}
+
+order_input = {
+    "shipping": {"street": "John Doe Street", "number": 123},
+    "coupons": ["WELCOME10", "VIP2026"],
+    "line_items": [
+        {"sku": "KB-01", "qty": 2},
+        {"sku": "MS-09", "qty": 1},
+    ],
+    "warehouses": {
+        "NL": {"city": "Amsterdam", "stock": 50},
+        "DE": {"city": "Berlin", "stock": 25},
+    },
+}
+
+validated_order = validate(order_input, order_schema)
+assert validated_order == order_input
+```
+
+---
+
+## 5. Transformations and Serialization (`scale`)
+
+Maat separates pure validation from transformation so pure validation pays zero transformation overhead:
+
+* **`validate(input_dict, counter_dict)`** — Runs validation only (ignores `pre_transform` and `transform`).
+* **`scale(input_dict, counter_dict)`** — Runs `pre_transform` **before** validating the value, then runs `transform` **after** validation succeeds.
+
+### Built-in Transformations (`maat.registered_transformation`)
+
+`'int'`, `'str'`, `'float'`, `'list'`, `'json'` (`json.dumps`), and `'json_dict'` (`json.loads`). You can register your own transformations in `maat.registered_transformation`.
+
+```python
+import json
+from maat import registered_transformation, scale, validate
+
+registered_transformation["normalize_email"] = lambda s: s.strip().lower()
+
+payload_schema = {
+    "email": {
+        "type": "str",
+        "pre_transform": "normalize_email",
+        "regex": r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    },
+    "count": {
+        "type": "int",
+        "pre_transform": "int",
+        "min_amount": 1,
+        "transform": "str",
+    },
+    "ratios": {
+        "type": "list",
+        "pre_transform": "float",
+        "nested": {"type": "float", "min_amount": 0.0},
+    },
+    "letters": {
+        "type": "list",
+        "pre_transform": "list",
+        "min_amount": 1,
+    },
+    "raw_payload": {
+        "type": "dict",
+        "pre_transform": "json_dict",
+        "key_regex": r"^[a-z_]+$",
+    },
+    "config": {
+        "type": "dict",
+        "transform": "json",
+        "nested": {
+            "mode": {"type": "str", "choices": ["fast", "strict"]},
+            "workers": {"type": "int", "min_amount": 1},
+        },
+    },
+}
+
+raw_input = {
+    "email": "  Alice@Example.COM  ",
+    "count": "7",
+    "ratios": ["0.5", "1.25"],
+    "letters": "abc",
+    "raw_payload": '{"source": "api"}',
+    "config": {"mode": "fast", "workers": 4},
+}
+
+scaled = scale(raw_input, payload_schema)
+assert scaled == {
+    "email": "alice@example.com",
+    "count": "7",
+    "ratios": [0.5, 1.25],
+    "letters": ["a", "b", "c"],
+    "raw_payload": {"source": "api"},
+    "config": json.dumps({"mode": "fast", "workers": 4}),
+}
+
+# Pure validate() skips pre_transform / transform when data is already typed
+already_typed = {
+    "email": "alice@example.com",
+    "count": 7,
+    "ratios": [0.5, 1.25],
+    "letters": ["a", "b", "c"],
+    "raw_payload": {"source": "api"},
+    "config": {"mode": "fast", "workers": 4},
+}
+assert validate(already_typed, payload_schema) == already_typed
+
+registered_transformation.pop("normalize_email", None)
+```
+
+---
+
+## 6. Function Argument Protection (`@protected`)
+
+`@protected(schema)` validates and scales positional and keyword arguments before executing a function:
+
+* Default behavior raises `maat.Invalid` on invalid arguments.
+* `fail_is_none=True` returns `None` instead of raising when validation fails.
+* `custom_exception=<ExceptionInstanceOrClass>` raises your own exception on failure.
+
+```python
+from maat import Invalid, protected
+
+create_user_schema = {
+    "name": {"type": "str", "choices": ["John Doe", "Jane Doe"]},
+    "age": {"type": "int", "pre_transform": "int", "min_amount": 18},
+    "role": {"type": "str", "default": "member"},
+}
+
+
+@protected(create_user_schema)
+def create_user(name, age, role="member"):
+    return f"{name} ({age}) [{role}]"
+
+
+# Positional and keyword arguments are both validated and scaled
+assert create_user("John Doe", "29") == "John Doe (29) [member]"
+assert create_user(name="Jane Doe", age=34, role="admin") == "Jane Doe (34) [admin]"
+
+try:
+    create_user("Peter Pan", 25)
+except Invalid as exc:
+    assert 'not in valid choices' in str(exc)
+
+
+# Return None on invalid input with fail_is_none=True
+@protected(create_user_schema, fail_is_none=True)
+def try_create_user(name, age, role="member"):
+    return f"{name} ({age}) [{role}]"
+
+
+assert try_create_user("Peter Pan", 25) is None
+
+
+# Raise a custom domain exception on invalid input
+@protected(create_user_schema, custom_exception=ValueError("invalid user arguments"))
+def strict_create_user(name, age, role="member"):
+    return f"{name} ({age}) [{role}]"
+
+
+try:
+    strict_create_user("John Doe", 12)
+except ValueError as exc:
+    assert str(exc) == "invalid user arguments"
+```
+
+---
+
+## 7. Plain Python Class and Dataclass Schemas
+
+Maat follows an **`out -> inner -> out`** architecture for class schemas:
+
+1. **Zero Inheritance:** Write 100% plain Python classes (`class Address:`) or **any `@dataclass`** (`@dataclass`, `@dataclass(frozen=True)`, `@dataclass(slots=True)`, `@dataclass(kw_only=True)`) — no `BaseModel` and no metaclasses.
+2. **Both Constraint Syntaxes Supported:** Attach constraints either via PEP 593 `Annotated[int, {'min_amount': 1}]` (100% clean in `mypy`, `pyright`, VS Code, and PyCharm), `dataclasses.field(metadata={...})`, or concise `number: int = {'min_amount': 1}` class attributes — plus `field(default_factory=dict)` / `field(default_factory=list)` on both dataclasses and plain classes.
+3. **Zero-Setup Cached API (`WeakKeyDictionary`):**
+   * `validate_class(data, Cls)` and `scale_class(data, Cls)` — compile `Cls` on first call (cached in a `WeakKeyDictionary` for ~25 ns lookups thereafter) and validate `dict -> dict` with **zero object allocation**.
+   * `to_instance(data, Cls)` — hydrates typed `Cls` instances in one line, and `to_dict(instance)` unwraps them back to plain dictionaries automatically.
+   * `ClassAdapter(Cls)` (aliased as `ClassAdaptor`) and `compile_class(Cls)` (which returns a defensive deep copy of the compiled `counter_dict`) are also available when you want an explicit adapter object or raw schema dict.
+
+### 7.1 Plain Classes with `validate_class`, `to_instance`, and `to_dict`
+
+No `ClassAdapter(...)` setup variable is required — `User` is compiled on first call and cached automatically. Standard annotations (`int`, `str`, `float`, `UUID`, `Optional[T]`, `List[T]`, `List[NestedClass]`, `Dict[str, NestedClass]`, `dict`, and `ClassVar`) work alongside methods, `@property`, and foreign DTO objects:
+
+```python
+from dataclasses import field
+from typing import ClassVar, Dict, List, Optional
+from uuid import UUID
+from maat import ClassAdapter, compile_class, to_dict, to_instance, validate_class
+
+
+class Address:
+    city: str = {"min_length": 1, "max_length": 64}
+    house_number: int = {"min_amount": 1}
+
+
+class User:
+    SCHEMA_VERSION: ClassVar[int] = 1
+
+    id: int = {"min_amount": 1}
+    uid: UUID
+    name: str = {"min_length": 1, "max_length": 35}
+    role: str = "member"
+    nickname: Optional[str] = None
+    tags: List[str] = ["user"]
+    labels: List[str] = {"optional": True, "min_amount": 1, "nested": {"min_length": 2}}
+    notes: str = {"optional": True}
+    meta: dict = field(default_factory=dict)
+    address: Address
+    offices: Dict[str, Address] = {"optional": True}
+
+    @property
+    def summary(self) -> str:
+        return f"{self.name} @ {self.address.city}"
+
+
+raw = {
+    "id": 23,
+    "uid": "c9bf9e57-1685-4c89-bafb-ff5af830be8a",
+    "name": "John Doe",
+    "address": {"city": "Amsterdam", "house_number": 42},
+    "offices": {"hq": {"city": "Utrecht", "house_number": 7}},
+}
+
+# 1. Fast dict -> dict validation (zero object allocation)
+validated_dict = validate_class(raw, User)
+assert validated_dict["role"] == "member"
+assert validated_dict["meta"] == {}
+assert "notes" not in validated_dict
+
+# 2. Hydrate plain instances in 1 line (mutable defaults stay isolated per call)
+user = to_instance(raw, User)
+user.tags.append("mutated")
+fresh_user = to_instance(raw, User)
+assert fresh_user.tags == ["user"]
+assert fresh_user.summary == "John Doe @ Amsterdam"
+assert fresh_user.offices["hq"].city == "Utrecht"
+assert to_dict(fresh_user) == validated_dict
+
+# Omitted 'optional: True' fields raise AttributeError (never leak constraint dicts)
+try:
+    _ = fresh_user.notes
+    raise AssertionError("Expected AttributeError")
+except AttributeError:
+    pass
+
+# 3. Validate or hydrate from arbitrary foreign DTO objects via __dict__
+class ExternalUserDTO:
+    def __init__(self, payload):
+        self.__dict__ = dict(payload)
+
+
+dto = ExternalUserDTO(raw)
+assert validate_class(dto, User) == validated_dict
+assert to_instance(dto, User).address.city == "Amsterdam"
+
+# Explicit handle or defensive counter_dict copy when needed
+assert ClassAdapter(User).validate(raw) == validated_dict
+assert "SCHEMA_VERSION" not in compile_class(User)
+```
+
+### 7.2 Any `@dataclass` (`@dataclass`, `frozen=True`, `slots=True`) with `Annotated`
+
+Zero `maat` imports are needed in your model definitions — 100% clean in `mypy`, `pyright`, VS Code, and PyCharm, with real `__init__`, `__repr__`, and structural `==` equality:
+
+```python
+from dataclasses import dataclass, field
+from typing import Annotated, List, Optional
+from maat import to_dict, to_instance, validate_class
+
+
+@dataclass(frozen=True)
+class GeoPoint:
+    lat: Annotated[float, {"min_amount": -90.0, "max_amount": 90.0}]
+    lng: Annotated[float, {"min_amount": -180.0, "max_amount": 180.0}]
+
+
+@dataclass(slots=True)
+class StoreLocation:
+    id: Annotated[int, {"min_amount": 1}]
+    name: Annotated[str, {"min_length": 2, "max_length": 64}]
+    coords: GeoPoint
+    tags: Annotated[List[Annotated[str, {"min_length": 2}]], {"min_amount": 1}] = field(
+        default_factory=lambda: ["retail"]
+    )
+    meta: dict = field(default_factory=dict)
+    notes: Annotated[Optional[str], {"max_length": 120}] = None
+
+
+raw_store = {
+    "id": 10,
+    "name": "Amsterdam Flagship",
+    "coords": {"lat": 52.3676, "lng": 4.9041},
+}
+
+# Hydrates slotted StoreLocation and nested frozen GeoPoint
+store = to_instance(raw_store, StoreLocation)
+assert store == StoreLocation(
+    id=10,
+    name="Amsterdam Flagship",
+    coords=GeoPoint(lat=52.3676, lng=4.9041),
+    tags=["retail"],
+    meta={},
+    notes=None,
+)
+assert to_dict(store) == validate_class(raw_store, StoreLocation)
+```
+
+### 7.3 Mixing Styles (`Annotated`, `field(metadata=...)`, and `= {...}` Together)
+
+You can mix constraint styles across classes — or even inside the same class:
+
+```python
+from dataclasses import dataclass, field
+from typing import Annotated
+from maat import to_instance
+
+
+@dataclass
+class OrderItem:
+    sku: Annotated[str, {"min_length": 2}]                  # PEP 593 Annotated
+    qty: int = field(default=1, metadata={"min_amount": 1}) # dataclass field metadata and default
+
+
+class Order:
+    order_id: Annotated[int, {"min_amount": 1}]
+    priority: int = {"min_amount": 1, "max_amount": 5}      # classic Maat dict syntax
+    items: list[OrderItem]                                  # plain class embedding @dataclass
+    context: dict = field(default_factory=dict)
+
+
+order = to_instance(
+    {"order_id": 42, "priority": 2, "items": [{"sku": "KB-01"}]},
+    Order,
+)
+assert order.items[0] == OrderItem(sku="KB-01", qty=1)
+assert order.context == {}
+```
+
+### 7.4 Inheritance, Transformations (`scale_class`), and `@protected` on Classes or Functions
+
+Subclasses inherit and override parent fields along Python's MRO, `to_instance()` automatically uses `scale` when transforms are present, and `@protected` works directly on **annotated functions** or **schema classes**:
+
+```python
+from typing import Annotated
+from maat import Invalid, protected, registered_transformation, scale_class, to_instance
+
+registered_transformation["strip_title"] = lambda s: s.strip()
+
+
+class BaseAccount:
+    id: int = {"min_amount": 1}
+    role: str = "member"
+    tier: str = "free"
+
+
+class AdminAccount(BaseAccount):
+    role: str = {"choices": ["admin", "superadmin"]}
+    tier = "enterprise"
+    department: str = {"pre_transform": "strip_title", "min_length": 2}
+
+
+admin = to_instance(
+    {"id": 1, "role": "superadmin", "department": "  Security  "},
+    AdminAccount,
+)
+assert admin.tier == "enterprise"
+assert admin.department == "Security"
+assert scale_class({"id": 2, "role": "admin", "department": "  Infra  "}, AdminAccount) == {
+    "id": 2,
+    "role": "admin",
+    "tier": "enterprise",
+    "department": "Infra",
+}
+
+
+# Option A: Decorate an annotated function directly (compiled once at decoration time)
+@protected
+def open_store(
+    name: Annotated[str, {"min_length": 2}],
+    capacity: Annotated[int, {"cast": True, "min_amount": 1}],
+    country: str = "NL",
+):
+    return {"name": name, "capacity": capacity, "country": country}
+
+
+assert open_store("Delft Hub", "150") == {
+    "name": "Delft Hub",
+    "capacity": 150,
+    "country": "NL",
+}
+
+
+# Option B: Pass a plain class or @dataclass directly to @protected(...)
+class CreateAccountArgs:
+    username: str = {"min_length": 3}
+    age: int = {"cast": True, "min_amount": 18}
+    role: str = "member"
+
+
+@protected(CreateAccountArgs)
+def create_account(username, age, role="member"):
+    return {"username": username, "age": age, "role": role}
+
+
+assert create_account("alice", "24") == {"username": "alice", "age": 24, "role": "member"}
+
+try:
+    create_account("alice", "15")
+except Invalid as exc:
+    assert "integer is less then 18" in str(exc)
+
+registered_transformation.pop("strip_title", None)
+```
+
+---
+
+## 8. Extending Maat with Custom Validation Types (`maat.types`)
+
+Register custom validation functions in `maat.types` to support domain-specific types (such as ISO datetimes, strict booleans, money types, or custom business rules — see [`tests/test_extend_types.py`](https://github.com/Attumm/Maat/blob/main/tests/test_extend_types.py) and [`tests/tests.py`](https://github.com/Attumm/Maat/blob/main/tests/tests.py)).
+
+Any keyword parameters accepted by your validator function (such as `formats` below) automatically become valid schema keys in **both** dictionary `counter_dict` schemas and `ClassAdaptor` plain classes!
+
+```python
+from datetime import datetime
+from maat import ClassAdaptor, Invalid, types, validate
+
+
+def datetime_parse(val, key=None, formats="%Y-%m-%dT%H:%M:%S.%f", *args, **kwargs):
+    """Parse datetime string 'val' using 'formats' and return a datetime object."""
+    try:
+        return datetime.strptime(val, formats)
+    except Exception:
+        raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
+
+
+def strict_bool(val, key=None, *args, **kwargs):
+    if not isinstance(val, bool):
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": not a bool')
+    return val
+
+
+types["custom_datetime"] = datetime_parse
+types["datetime"] = datetime_parse
+types["bool"] = strict_bool
+
+# 1. Use custom types in dictionary counter_dict schemas
+dict_schema = {
+    "created": {"type": "custom_datetime"},
+    "release_date": {"type": "custom_datetime", "formats": "%Y-%m-%d"},
+    "published": {"type": "bool"},
+}
+
+validated = validate(
+    {
+        "created": "2022-01-28T15:01:46.0000",
+        "release_date": "2026-12-25",
+        "published": True,
+    },
+    dict_schema,
+)
+assert validated == {
+    "created": datetime(2022, 1, 28, 15, 1, 46),
+    "release_date": datetime(2026, 12, 25, 0, 0),
+    "published": True,
+}
+
+
+# 2. Use custom types in plain Python classes (by Python type or registered string name)
+class ReleaseEvent:
+    title: str = {"min_length": 1}
+    published: bool = True
+    created: datetime
+    release_date: "custom_datetime" = {"formats": "%Y-%m-%d"}
+
+
+event_adaptor = ClassAdaptor(ReleaseEvent)
+event = event_adaptor.to_instance({
+    "title": "Maat 3",
+    "created": "2022-01-28T15:01:46.0000",
+    "release_date": "2026-12-25",
+})
+assert event.published is True
+assert event.created == datetime(2022, 1, 28, 15, 1, 46)
+assert event.release_date == datetime(2026, 12, 25, 0, 0)
+
+types.pop("custom_datetime", None)
+types.pop("datetime", None)
+types.pop("bool", None)
+```
+
+---
+
+## 9. Secure Validation on Encrypted Data
+
+Maat supports validating encrypted data **without keeping plaintext in the resulting payload**. By pairing `pre_transform` (decrypt) with `transform` (re-encrypt), Maat decrypts each field momentarily during validation, enforces all validation rules, and immediately re-encrypts valid values — helping maintain data privacy and regulatory compliance (e.g., GDPR).
+
+> **Security Note:** The AES-ECB helper below mirrors [`tests/test_validation_on_encrypted_values.py`](https://github.com/Attumm/Maat/blob/main/tests/test_validation_on_encrypted_values.py) for deterministic demonstration purposes only. Always use authenticated encryption (such as AES-GCM with unique nonces) in production systems.
+
+```python
+import base64
+import os
+from Crypto.Cipher import AES
+import maat
+from maat import ClassAdaptor, Invalid
+
+
+def encode(msg_text):
+    """Encrypt plaintext with AES-ECB (demo only) and return base64 string."""
+    secret_key = os.environ.get("secret", "veryMuchSecret").encode("utf-8")
+    msg_text_bytes = msg_text.rjust(32).encode("utf-8")
+    cipher = AES.new(secret_key, AES.MODE_ECB)
+    return base64.b64encode(cipher.encrypt(msg_text_bytes)).decode("utf-8")
+
+
+def decode(encoded):
+    """Decrypt base64 AES-ECB ciphertext (demo only) and strip padding."""
+    secret_key = os.environ.get("secret", "veryMuchSecret").encode("utf-8")
+    cipher = AES.new(secret_key, AES.MODE_ECB)
+    decrypted_bytes = cipher.decrypt(base64.b64decode(encoded))
+    return decrypted_bytes.decode("utf-8").lstrip()
+
+
+os.environ["secret"] = "super super secret key".rjust(32)
+maat.registered_transformation["encode"] = encode
+maat.registered_transformation["decode"] = decode
+
+# 1. Validate incoming plaintext and encrypt on output
+ingest_schema = {
+    "name": {"type": "str", "regex": "John Doe", "transform": "encode"},
+    "address": {"type": "str", "regex": "John Doe Street", "transform": "encode"},
+}
+
+encrypted_record = maat.scale(
+    {"name": "John Doe", "address": "John Doe Street"},
+    ingest_schema,
+)
+assert encrypted_record == {
+    "name": "LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=",
+    "address": "LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=",
+}
+
+# 2. Decrypt -> validate -> re-encrypt already-encrypted records via maat.scale()
+encrypted_validation_schema = {
+    "name": {
+        "type": "str",
+        "regex": "John Doe",
+        "pre_transform": "decode",
+        "transform": "encode",
+    },
+    "address": {
+        "type": "str",
+        "regex": "John Doe Street",
+        "pre_transform": "decode",
+        "transform": "encode",
+    },
+}
+
+revalidated_record = maat.scale(encrypted_record, encrypted_validation_schema)
+assert revalidated_record == encrypted_record
+
+
+# 3. Same decrypt -> validate -> re-encrypt workflow with ClassAdaptor
+class EncryptedCustomer:
+    name: str = {"regex": "John Doe", "pre_transform": "decode", "transform": "encode"}
+    address: str = {"regex": "John Doe Street", "pre_transform": "decode", "transform": "encode"}
+
+
+customer_adaptor = ClassAdaptor(EncryptedCustomer)
+customer = customer_adaptor.to_instance(encrypted_record)
+assert customer.name == encrypted_record["name"]
+assert customer.address == encrypted_record["address"]
+
+# Invalid underlying plaintext inside ciphertext still fails validation before re-encrypting
+strict_jane_schema = {
+    **encrypted_validation_schema,
+    "name": {
+        "type": "str",
+        "regex": "Jane",
+        "pre_transform": "decode",
+        "transform": "encode",
+    },
+}
+try:
+    maat.scale(encrypted_record, strict_jane_schema)
+except Invalid as exc:
+    assert str(exc) == 'key: "name" contains invalid item "John Doe": does not adhere to regex rules Jane'
+```
+
+---
+
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details
+This project is licensed under the MIT License — see the [LICENSE](https://github.com/Attumm/Maat/blob/main/LICENSE) file for details.
 
 ## Note
-This project is being used in production by multiple companies.
 
+This project is being used in production by multiple companies.
 
 ## Benchmark
 
