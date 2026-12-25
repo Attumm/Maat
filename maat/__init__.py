@@ -7,9 +7,18 @@ from .validations import int_validation, str_validation, float_validation, list_
 from .transformations import registered_transformation
 
 from .extras import protected
-from .adaptors import ClassAdaptor, compile_class
+from .adaptors import (
+    ClassAdapter,
+    ClassAdaptor,
+    compile_class,
+    scale_class,
+    to_dict,
+    to_instance,
+    validate_class,
+)
 from .version import VERSION as version
 
 __all__ = ['scale', 'protected', 'Invalid', 'types', 'registered_transformation',
            'int_validation', 'str_validation', 'float_validation', 'list_validation', 'dict_validation', 'uuid_validation',
-           'validate', 'ClassAdaptor', 'compile_class', 'version']
+           'validate', 'ClassAdapter', 'ClassAdaptor', 'compile_class',
+           'validate_class', 'scale_class', 'to_instance', 'to_dict', 'version']
