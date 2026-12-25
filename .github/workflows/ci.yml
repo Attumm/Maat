@@ -14,11 +14,6 @@ permissions:
 jobs:
   build:
     runs-on: ${{ matrix.os }}
-    services:
-      redis:
-        image: redis
-        ports:
-          - 6379:6379
     strategy:
       matrix:
         include:
@@ -46,14 +41,19 @@ jobs:
           pip install -r test-requirements.txt
       - name: Run Pylama
         run: |
-          pylama maat/* -i E501
-      # - name: Run MyPy strict
-      #   run: |
-      #     mypy --strict
+          pylama maat/* tests/test_readme.py -i E501
       - name: Run Unit Tests
         run: |
           coverage run -m unittest discover
-      - name: Upload coverage reports to Codecov
+      - name: Enforce 100% Coverage Gate
+        run: |
+          if [[ "${{ matrix.python-version }}" == "3.8" || "${{ matrix.python-version }}" == "3.9" ]]; then
+            coverage report --fail-under=95
+          else
+            coverage report --fail-under=100
+          fi
+      - name: Upload coverage reports to Codecov, send only once
+        if: matrix.python-version == '3.12'
         uses: codecov/codecov-action@v4.0.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
