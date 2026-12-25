@@ -1849,7 +1849,7 @@ class TestSuiteStrCastEdgeCaseViaClassAdaptor(_SingleFieldValidatorMixin, _mod_e
 # Property-Based Fuzzing (Hypothesis): Random Schemas & Arbitrary Payloads
 # Verifies exact out -> inner -> out equivalence with core maat.validate
 # ---------------------------------------------------------------------------
-from hypothesis import given, settings  # noqa: E402
+from hypothesis import example, given, settings  # noqa: E402
 import hypothesis.strategies as st  # noqa: E402
 
 
@@ -1941,6 +1941,10 @@ def _schema_and_payload_strategy(draw):
 class TestClassAdaptorPropertyBased(unittest.TestCase):
 
     @settings(max_examples=150, deadline=None)
+    @example(data=(
+        {'c': {'type': 'str', 'nullable': True}, 'sub': {'type': 'aso_array', 'nested': {'x': {'type': 'str'}}}},
+        {'c': None, 'sub': {'x': ''}},
+    ))
     @given(data=_schema_and_payload_strategy())
     def test_fuzz_equivalence_with_raw_maat_on_dicts_and_objects(self, data):
         schema, payload = data
@@ -1956,15 +1960,16 @@ class TestClassAdaptorPropertyBased(unittest.TestCase):
 
         try:
             raw_expected = validate(payload, schema)
-        except Invalid as exc:
-            with self.assertRaises(Invalid) as ctx_dict:
+        except (Invalid, TypeError) as exc:
+            exc_tp = type(exc)
+            with self.assertRaises(exc_tp) as ctx_dict:
                 ad.validate(payload)
             self.assertEqual(str(ctx_dict.exception), str(exc))
-            with self.assertRaises(Invalid):
+            with self.assertRaises(exc_tp):
                 ad.to_instance(payload)
-            with self.assertRaises(Invalid):
+            with self.assertRaises(exc_tp):
                 ad.validate(f_obj)
-            with self.assertRaises(Invalid):
+            with self.assertRaises(exc_tp):
                 ad.to_instance(f_obj)
         else:
             self.assertEqual(ad.validate(payload), raw_expected)
