@@ -30,6 +30,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip "setuptools<82" build twine
+          pip install -r test-requirements.txt
+
       - name: Check package version consistency and tag match
         run: |
           pkg_ver=$(python -c "from maat.version import VERSION; print(VERSION)")
@@ -38,11 +43,6 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             test "$GITHUB_REF_NAME" = "v$pkg_ver"
           fi
-
-      - name: Install dependencies
-        run: |
-          pip install --upgrade pip "setuptools<82" build twine
-          pip install -r test-requirements.txt
 
       - name: Run quality checks
         run: |
