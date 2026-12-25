@@ -1,52 +1,199 @@
+import dataclasses
+import enum
+import inspect
 import sys
 import types as _py_types
-from typing import Any, ForwardRef, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import Any, ClassVar, Dict, ForwardRef, Generic, Optional, Type, TypeVar, Union, get_args, get_origin, get_type_hints
 from uuid import UUID
+import weakref
 
-from ..maat import scale as _scale, special_arguments as _special_args, validate as _validate
+from ..maat import scale as _scale, validate as _validate
 from ..validations import types as _maat_types
 
+T = TypeVar('T')
+
 _NONE_TYPE = type(None)
+_HEAPTYPE_FLAG = 1 << 9
+_KW_ONLY = getattr(dataclasses, 'KW_ONLY', None)
 _UNION_ORIGINS = (Union, getattr(_py_types, 'UnionType', Union))
 _TYPE_NAMES = {int: 'int', str: 'str', float: 'float', UUID: 'uuid', list: 'list', dict: 'dict'}
+_BUILTIN_NON_LIST_TYPES = {'int', 'str', 'float', 'uuid', 'dict'}
+_CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array'}
 _TRANSFORM_KEYS = {'pre_transform', 'transform'}
 _CONSTRAINTS_CACHE = '__maat_constraints__'
-_CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array'}
+
+_NON_SCHEMA_BASES = (dict, list, tuple, set, frozenset, bytes, str, int, float, BaseException, enum.Enum)
+_NON_PLAIN_INSTANCES = (
+    type, _py_types.FunctionType, _py_types.BuiltinFunctionType,
+    _py_types.MethodType, _py_types.ModuleType, BaseException,
+)
+_IGNORED_CLASS_ATTRS = (
+    _py_types.FunctionType, _py_types.BuiltinFunctionType,
+    _py_types.MemberDescriptorType, classmethod, staticmethod, property,
+)
+_FORBIDDEN_CONSTRAINT_KEYS = {'type', 'val', 'key', 'self', 'dict', 'list', 'aso_array'}
+_FIELD_OPTION_KEYS = {
+    'optional', 'nullable', 'default', 'empty_list',
+    'transform', 'pre_transform', 'skip_failed', 'list_dicts',
+}
 _VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'choices', 'cast', 'key_regex'}
-_BASE_CONSTRAINT_KEYS = _special_args | _VALIDATOR_KWARGS
+_BASE_CONSTRAINT_KEYS = _FIELD_OPTION_KEYS | _VALIDATOR_KWARGS
+
+_CACHE: 'weakref.WeakKeyDictionary[type, ClassAdaptor[Any]]' = weakref.WeakKeyDictionary()
+
+
+class _DeletedDefault:
+    def __get__(self, obj, owner=None):
+        raise AttributeError
+
+
+class _MutableDefaultDescriptor:
+    def __init__(self, val):
+        self._val = _copy_tree(val)
+
+    def __get__(self, obj, owner=None):
+        return _copy_tree(self._val)
+
+
+class _FactorySentinel:
+    def __init__(self, factory):
+        self.factory = factory
+
+
+_DELETED_DEFAULT = _DeletedDefault()
+
+
+def _copy_tree(root, materialize=False):
+    if isinstance(root, dict):
+        out = {}
+        stack = [(root, out)]
+        while stack:
+            src, dst = stack.pop()
+            for k, v in src.items():
+                if materialize and isinstance(v, _FactorySentinel):
+                    v = v.factory()
+                if isinstance(v, dict):
+                    child = {}
+                    dst[k] = child
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    dst[k] = [_copy_tree(x, materialize) for x in v]
+                else:
+                    dst[k] = v
+        return out
+    if isinstance(root, list):
+        return [_copy_tree(x, materialize) for x in root]
+    return root
+
+
+def _is_plain_instance(obj):
+    if isinstance(obj, _NON_PLAIN_INSTANCES):
+        return False
+    return type(getattr(obj, '__dict__', None)) is dict or dataclasses.is_dataclass(obj)
+
+
+def _instance_to_shallow_dict(obj):
+    d = getattr(obj, '__dict__', None)
+    if type(d) is dict:
+        return dict(d)
+    return {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj) if hasattr(obj, f.name)}
+
+
+def _bind_instance_data(cls, is_slotted, validated):
+    inst = object.__new__(cls)
+    if not is_slotted:
+        object.__setattr__(inst, '__dict__', validated)
+    else:
+        for k, v in validated.items():
+            object.__setattr__(inst, k, v)
+    return inst
+
+
+def _is_valid_schema_type(tp):
+    return (
+        isinstance(tp, type)
+        and tp.__module__ not in ('typing', 'typing_extensions')
+        and bool(tp.__flags__ & _HEAPTYPE_FLAG)
+        and not issubclass(tp, _NON_SCHEMA_BASES)
+        and not getattr(tp, '_is_protocol', False)
+    )
 
 
 def _is_nested_class(tp):
     return (
-        isinstance(tp, type)
+        _is_valid_schema_type(tp)
         and tp not in _TYPE_NAMES
         and tp.__name__ not in _maat_types
-        and any('__annotations__' in b.__dict__ for b in tp.__mro__ if b is not object)
+        and (tp.__dictoffset__ != 0 or dataclasses.is_dataclass(tp))
     )
 
 
-def _resolve_ref(tp, module_name, localns):
+def _get_caller_frames(frames_box):
+    if not frames_box:
+        frames = []
+        frame = sys._getframe(2)
+        while frame is not None:
+            frames.append(frame.f_locals)
+            frame = frame.f_back
+        frames_box.append(tuple(frames))
+    return frames_box[0]
+
+
+def _resolve_ref(tp, module_name, frames_box):
     if isinstance(tp, ForwardRef):
         tp = tp.__forward_arg__
     if not isinstance(tp, str) or tp in _maat_types:
         return tp
+    if len(tp) >= 2 and tp[0] == tp[-1] and tp[0] in ("'", '"') and tp[1:-1] in _maat_types:
+        return tp[1:-1]
     holder = type('_H', (), {'__annotations__': {'x': tp}, '__module__': module_name})
     try:
-        return get_type_hints(holder, localns=localns)['x']
-    except Exception as exc:
-        raise TypeError(f'Unsupported or unresolved string annotation: {tp!r}') from exc
+        return get_type_hints(holder, localns=None)['x']
+    except Exception:
+        pass
+    custom_proxies = {k: type(k, (), {}) for k in _maat_types if k not in _BUILTIN_NON_LIST_TYPES and k not in _CONTAINER_TYPES}
+    for ns in (*_get_caller_frames(frames_box), custom_proxies):
+        try:
+            return get_type_hints(holder, localns=ns)['x']
+        except Exception:
+            continue
+    raise TypeError(f'Unsupported or unresolved string annotation: {tp!r}')
 
 
-def _validate_constraints(name, spec_type, constraint_dict):
+def _unwrap_annotated(tp, module_name, frames_box):
+    tp = _resolve_ref(tp, module_name, frames_box)
+    constraints = []
+    while getattr(tp, '__metadata__', None) is not None and getattr(tp, '__origin__', None) is not None:
+        for meta in tp.__metadata__:
+            if isinstance(meta, dict):
+                constraints.append(dict(meta))
+        args = get_args(tp)
+        tp = _resolve_ref(args[0] if args else tp.__origin__, module_name, frames_box)
+    return tp, constraints
+
+
+def _validator_params(spec_type):
+    sig = inspect.signature(_maat_types[spec_type])
+    return {
+        name for name, p in sig.parameters.items()
+        if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+    } - _FORBIDDEN_CONSTRAINT_KEYS
+
+
+def _validate_constraints(name, spec, ref_info, constraint_dict):
     if not constraint_dict:
         raise ValueError(
             f'Empty constraint dict {{}} on {name!r} is ambiguous; '
             "omit '= {}' or use {'default': {}} for an empty dict default"
         )
-    fn = _maat_types.get(spec_type)
-    code = getattr(fn, '__code__', None)
-    fn_params = set(code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]) if code else set()
-    unknown = set(constraint_dict) - (_BASE_CONSTRAINT_KEYS | fn_params)
+    forbidden = set(constraint_dict) & _FORBIDDEN_CONSTRAINT_KEYS
+    if forbidden:
+        raise ValueError(f'Forbidden Maat constraint keys on {name!r}: {sorted(forbidden)}')
+    allowed = _BASE_CONSTRAINT_KEYS | _validator_params(spec['type'])
+    if 'nested' in constraint_dict:
+        _validate_nested_constraint(name, spec, ref_info, constraint_dict['nested'])
+        allowed = allowed | {'nested'}
+    unknown = set(constraint_dict) - allowed
     if unknown:
         raise ValueError(
             f'Unknown Maat constraint keys on {name!r}: {sorted(unknown)}; '
@@ -54,30 +201,57 @@ def _validate_constraints(name, spec_type, constraint_dict):
         )
 
 
-def _compile_list_type(args, module_name, localns):
+def _validate_nested_constraint(name, spec, ref_info, inner):
+    if ref_info is not None or spec['type'] in _BUILTIN_NON_LIST_TYPES:
+        raise ValueError(f"Cannot override 'nested' constraint directly on {name!r}")
+    if spec['type'] == 'list' and 'nested' in spec:
+        if not isinstance(inner, dict) or not inner:
+            raise ValueError(f"Invalid 'nested' element constraint dict on {name!r}")
+        elem_type = spec['nested']['type']
+        if 'type' in inner and inner['type'] != elem_type:
+            raise ValueError(f"Cannot override list element type {elem_type!r} on {name!r}")
+        rem = {k: v for k, v in inner.items() if k != 'type'}
+        if rem:
+            _validate_constraints(name, spec['nested'], None, rem)
+
+
+def _compile_list_type(args, module_name, frames_box):
     if not args or isinstance(args[0], TypeVar):
         return {'type': 'list'}, None
-    inner = _resolve_ref(args[0], module_name, localns)
+    inner, elem_constraints = _unwrap_annotated(args[0], module_name, frames_box)
     if _is_nested_class(inner):
+        if elem_constraints:
+            raise TypeError(f'Unsupported element metadata on nested class list: {args[0]!r}')
         return {'type': 'list_dicts'}, ('list', inner)
-    inner_spec, inner_ref = _compile_field_type(inner, module_name, localns)
+    inner_spec, inner_ref = _compile_field_type(inner, module_name, frames_box)
     if inner_ref is not None or 'nullable' in inner_spec or 'nested' in inner_spec or inner_spec['type'] in _CONTAINER_TYPES:
         raise TypeError(f'Unsupported nested list element type in Maat: {args[0]!r}')
+    for cdict in elem_constraints:
+        _validate_constraints('<list_item>', inner_spec, None, cdict)
+        _merge_constraint_dict(inner_spec, cdict)
     return {'type': 'list', 'nested': inner_spec}, None
 
 
-def _compile_dict_type(args, module_name, localns):
-    if not args or all(isinstance(a, TypeVar) for a in args) or args == (str, Any):
+def _compile_dict_type(args, module_name, frames_box):
+    if not args or all(isinstance(a, TypeVar) for a in args) or args in ((str, Any), (Any, Any)):
         return {'type': 'dict'}, None
     if len(args) == 2 and args[0] is str:
-        val_tp = _resolve_ref(args[1], module_name, localns)
+        val_tp = _resolve_ref(args[1], module_name, frames_box)
         if _is_nested_class(val_tp):
             return {'type': 'aso_array'}, ('aso', val_tp)
     raise TypeError(f'Unsupported parameterized dict annotation in Maat: dict[{args!r}]')
 
 
-def _compile_field_type(tp, module_name, localns):
-    tp = _resolve_ref(tp, module_name, localns)
+def _compile_field_type(tp, module_name, frames_box):
+    tp, ann_constraints = _unwrap_annotated(tp, module_name, frames_box)
+    spec, ref_info = _compile_core_type(tp, module_name, frames_box)
+    for cdict in ann_constraints:
+        _validate_constraints('<annotated>', spec, ref_info, cdict)
+        _merge_constraint_dict(spec, cdict)
+    return spec, ref_info
+
+
+def _compile_core_type(tp, module_name, frames_box):
     if isinstance(tp, str):
         return {'type': tp}, None
     origin = get_origin(tp)
@@ -86,66 +260,173 @@ def _compile_field_type(tp, module_name, localns):
         non_none = [a for a in raw_args if a is not _NONE_TYPE]
         if len(non_none) != 1 or len(non_none) == len(raw_args):
             raise TypeError(f'Only Optional[T] / T | None unions are supported, got {tp!r}')
-        spec, ref_info = _compile_field_type(non_none[0], module_name, localns)
+        spec, ref_info = _compile_field_type(non_none[0], module_name, frames_box)
         spec['nullable'] = True
         return spec, ref_info
     if origin is list:
-        return _compile_list_type(get_args(tp), module_name, localns)
+        return _compile_list_type(get_args(tp), module_name, frames_box)
     if origin is dict:
-        return _compile_dict_type(get_args(tp), module_name, localns)
+        return _compile_dict_type(get_args(tp), module_name, frames_box)
+    if tp in _TYPE_NAMES:
+        return {'type': _TYPE_NAMES[tp]}, None
+    if isinstance(tp, type) and tp.__name__ in _maat_types:
+        return {'type': tp.__name__}, None
     if _is_nested_class(tp):
         return {'type': 'dict'}, ('single', tp)
-    if tp is not bool and tp in _TYPE_NAMES:
-        return {'type': _TYPE_NAMES[tp]}, None
-    if isinstance(tp, type) and tp is not bool and tp.__name__ in _maat_types:
-        return {'type': tp.__name__}, None
+    if tp is bool:
+        raise TypeError("Unsupported field annotation: <class 'bool'> (register maat.types['bool'] to enable bool)")
     raise TypeError(f'Unsupported field annotation: {tp!r}')
 
 
-def _peek_mro_fields(cls):
+def _parse_dc_field(dc_field):
+    cdict = None
+    if dc_field.metadata:
+        maat_meta = dc_field.metadata.get('maat')
+        cdict = dict(maat_meta) if isinstance(maat_meta, dict) else dict(dc_field.metadata)
+    has_def, def_val = False, None
+    if dc_field.default is not dataclasses.MISSING:
+        has_def, def_val = True, _copy_tree(dc_field.default)
+    elif dc_field.default_factory is not dataclasses.MISSING:
+        has_def = True
+        if dc_field.default_factory is dict:
+            def_val = {}
+        elif dc_field.default_factory is list:
+            def_val = []
+        else:
+            def_val = _FactorySentinel(dc_field.default_factory)
+    return (cdict, has_def, def_val)
+
+
+def _clone_val_info(info):
+    cdict, has_def, def_val = info
+    return (dict(cdict) if cdict is not None else None, has_def, _copy_tree(def_val) if has_def else None)
+
+
+def _extract_attr_value(own, cached, dc_fields, name):
+    if cached is not None and name in cached:
+        return _clone_val_info(cached[name]), False
+    if dc_fields is not None and name in dc_fields:
+        return _parse_dc_field(dc_fields[name]), False
+    if name in own and own[name] is not _DELETED_DEFAULT:
+        val = own[name]
+        if isinstance(val, _py_types.MemberDescriptorType):
+            return None, False
+        if isinstance(val, dataclasses.Field):
+            return _parse_dc_field(val), True
+        if isinstance(val, _MutableDefaultDescriptor):
+            return (None, True, _copy_tree(val._val)), False
+        if isinstance(val, dict):
+            return (dict(val), False, None), True
+        return (None, True, _copy_tree(val)), False
+    return None, False
+
+
+def _is_ignored_annotation(resolved):
+    return (
+        resolved is ClassVar
+        or get_origin(resolved) is ClassVar
+        or resolved is dataclasses.InitVar
+        or isinstance(resolved, dataclasses.InitVar)
+        or (_KW_ONLY is not None and resolved is _KW_ONLY)
+    )
+
+
+def _validate_val_info(name, spec, ref_info, val_info):
+    if val_info is not None and val_info[0] is not None:
+        _validate_constraints(name, spec, ref_info, val_info[0])
+
+
+def _collect_base_overrides(own, cached, dc_fields, fields, base_to_cache, frames_box):
+    candidates = list(own.keys())
+    if cached is not None:
+        candidates.extend(k for k in cached if k not in own)
+    anns = own.get('__annotations__', {})
+    for name in candidates:
+        if name in anns or name not in fields or name == _CONSTRAINTS_CACHE or name.startswith('__'):
+            continue
+        if name in own and isinstance(own[name], _IGNORED_CLASS_ATTRS):
+            continue
+        prev_ann, prev_mod, _ = fields[name]
+        val_info, strip_attr = _extract_attr_value(own, cached, dc_fields, name)
+        if val_info is not None and val_info[0] is not None:
+            spec, ref_info = _compile_field_type(prev_ann, prev_mod, frames_box)
+            _validate_val_info(name, spec, ref_info, val_info)
+        if strip_attr:
+            base_to_cache[name] = _clone_val_info(val_info)
+        fields[name] = (prev_ann, prev_mod, val_info)
+
+
+def _peek_mro_fields(cls, frames_box):
     fields = {}
+    commit_plan = []
     for base in reversed(cls.__mro__):
         if base is object:
             continue
         own = base.__dict__
         cached = own.get(_CONSTRAINTS_CACHE)
+        dc_fields = own.get('__dataclass_fields__')
+        base_to_cache = {}
+        declared_names = []
         for name, ann in own.get('__annotations__', {}).items():
-            if not name.startswith('__'):
-                if cached is not None and name in cached:
-                    val_info = ('constraint', dict(cached[name]))
-                elif name in own and isinstance(own[name], dict):
-                    val_info = ('constraint', dict(own[name]))
-                elif name in own:
-                    val_info = ('default', own[name])
-                else:
-                    val_info = None
-                fields[name] = (ann, base.__module__, val_info)
-    return fields
+            if name.startswith('__'):
+                continue
+            resolved = _resolve_ref(ann, base.__module__, frames_box)
+            if _is_ignored_annotation(resolved):
+                continue
+            val_info, strip_attr = _extract_attr_value(own, cached, dc_fields, name)
+            spec, ref_info = _compile_field_type(resolved, base.__module__, frames_box)
+            _validate_val_info(name, spec, ref_info, val_info)
+            if strip_attr:
+                base_to_cache[name] = _clone_val_info(val_info)
+            fields[name] = (resolved, base.__module__, val_info)
+            declared_names.append(name)
+        _collect_base_overrides(own, cached, dc_fields, fields, base_to_cache, frames_box)
+        commit_plan.append((base, base_to_cache, declared_names))
+    return fields, commit_plan
 
 
-def _commit_mro_constraints(cls):
-    for base in reversed(cls.__mro__):
-        if base is object or _CONSTRAINTS_CACHE in base.__dict__:
+def _check_descriptor_conflicts(cls, field_names):
+    is_slotted_dc = cls.__dictoffset__ == 0 and dataclasses.is_dataclass(cls)
+    for base in cls.__mro__:
+        if base is object:
             continue
         own = base.__dict__
-        constraints = {}
-        for name in own.get('__annotations__', ()):
-            if not name.startswith('__') and name in own and isinstance(own[name], dict):
-                constraints[name] = dict(own[name])
+        for name in field_names:
+            if name in own and hasattr(own[name], '__set__'):
+                if not (is_slotted_dc and isinstance(own[name], _py_types.MemberDescriptorType)):
+                    raise TypeError(f'Field {name!r} on {cls.__name__} is shadowed by a slot or data descriptor')
+
+
+def _commit_base(base, base_to_cache, declared_names):
+    if base_to_cache and _CONSTRAINTS_CACHE not in base.__dict__:
+        for name in base_to_cache:
+            if name in base.__dict__:
                 delattr(base, name)
-        setattr(base, _CONSTRAINTS_CACHE, constraints)
+        setattr(base, _CONSTRAINTS_CACHE, base_to_cache)
+    own = base.__dict__
+    ancestors = [a for a in base.__mro__[1:] if a is not object]
+    for name in set(declared_names) | set(base_to_cache):
+        if name in own and isinstance(own[name], list):
+            setattr(base, name, _MutableDefaultDescriptor(own[name]))
+        elif name not in own and any(
+            name in a.__dict__ and not isinstance(a.__dict__[name], (_DeletedDefault, _py_types.MemberDescriptorType))
+            for a in ancestors
+        ):
+            setattr(base, name, _DELETED_DEFAULT)
 
 
-def _parse_class_node(cls, localns, visiting, adaptors, stack):
-    if getattr(cls, '__dictoffset__', 0) == 0:
+def _parse_class_node(cls, frames_box, visiting, adaptors, stack):
+    if not _is_valid_schema_type(cls):
+        raise TypeError(f'Expected a plain Python class, got {cls!r}')
+    if cls.__dictoffset__ == 0 and not dataclasses.is_dataclass(cls):
         raise TypeError(f'{cls.__name__} defines __slots__ without __dict__ and cannot be hydrated via __dict__')
     visiting.add(cls)
     stack.append((cls, True))
+    fields, commit_plan = _peek_mro_fields(cls, frames_box)
+    _check_descriptor_conflicts(cls, fields)
     compiled_fields = []
-    for name, (ann, mod_name, val_info) in _peek_mro_fields(cls).items():
-        spec, ref_info = _compile_field_type(ann, mod_name, localns)
-        if val_info is not None and val_info[0] == 'constraint':
-            _validate_constraints(name, spec['type'], val_info[1])
+    for name, (resolved, mod_name, val_info) in fields.items():
+        spec, ref_info = _compile_field_type(resolved, mod_name, frames_box)
         compiled_fields.append((name, spec, ref_info, val_info))
         if ref_info is not None:
             sub_cls = ref_info[1]
@@ -153,65 +434,119 @@ def _parse_class_node(cls, localns, visiting, adaptors, stack):
                 raise TypeError(f'Cyclic class definition involving {sub_cls.__name__}')
             if sub_cls not in adaptors:
                 stack.append((sub_cls, False))
-    return compiled_fields
+    return compiled_fields, commit_plan
 
 
-def _finalize_adaptor(target, cls, compiled_fields, adaptors):
-    counter_dict, nested, has_transforms = {}, [], False
+def _merge_constraint_dict(spec, cdict):
+    if 'nested' in cdict and spec['type'] == 'list' and 'nested' in spec:
+        spec['nested'].update(cdict['nested'])
+        spec.update({k: v for k, v in cdict.items() if k != 'nested'})
+    else:
+        spec.update(cdict)
+
+
+def _merge_field_val_info(spec, val_info):
+    if val_info is None:
+        return
+    cdict, has_def, def_val = val_info
+    if cdict is not None:
+        _merge_constraint_dict(spec, cdict)
+    if has_def:
+        spec['default'] = def_val
+
+
+def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts):
+    counter_dict, nested, mut_defaults = {}, [], []
+    has_transforms, has_mut_defaults = False, False
     for name, spec, ref_info, val_info in compiled_fields:
         if ref_info is not None:
             kind, sub_cls = ref_info
             sub_ad = adaptors[sub_cls]
             if kind == 'aso' and sub_ad._has_transforms:
                 raise TypeError(f'Transforms are not supported inside Dict[str, {sub_cls.__name__}] (aso_array)')
-            spec['nested'] = sub_ad.counter_dict
+            sub_cd = sub_ad.counter_dict
+            spec['nested'] = _copy_tree(sub_cd) if id(sub_cd) in used_nested_dicts else sub_cd
+            used_nested_dicts.add(id(sub_cd))
             nested.append((name, kind, sub_ad))
             has_transforms = has_transforms or sub_ad._has_transforms
-        if val_info is not None:
-            if val_info[0] == 'constraint':
-                spec.update(val_info[1])
-            else:
-                spec['default'] = val_info[1]
+            has_mut_defaults = has_mut_defaults or sub_ad._has_mutable_defaults
+        _merge_field_val_info(spec, val_info)
+        if 'default' in spec and isinstance(spec['default'], (dict, list, _FactorySentinel)):
+            mut_defaults.append((name, spec['default']))
+            has_mut_defaults = True
         has_transforms = has_transforms or bool(_TRANSFORM_KEYS & spec.keys())
         counter_dict[name] = spec
 
-    target.cls = cls
+    target._cls_ref = weakref.ref(cls)
+    target._is_slotted = cls.__dictoffset__ == 0
     target.counter_dict = counter_dict
     target._nested = tuple(nested)
+    target._mutable_defaults = tuple(mut_defaults)
+    target._has_mutable_defaults = has_mut_defaults
     target._has_transforms = has_transforms
     target._runner = _scale if has_transforms else _validate
     return target
+
+
+def _enqueue_nested_defaults(cur, cdict, key, kind, sub_ad, stack):
+    val = cur.get(key)
+    if val is None:
+        return
+    sub_cd = cdict[key]['nested']
+    if kind == 'single' and isinstance(val, dict):
+        stack.append((sub_ad, sub_cd, val))
+    elif kind == 'list' and isinstance(val, list):
+        stack.extend((sub_ad, sub_cd, item) for item in val if isinstance(item, dict))
+    elif kind == 'aso' and isinstance(val, dict):
+        stack.extend((sub_ad, sub_cd, v) for v in val.values() if isinstance(v, dict))
+
+
+def _detach_mutable_defaults(adaptor, root_dict):
+    stack = [(adaptor, adaptor.counter_dict, root_dict)]
+    while stack:
+        ad, cdict, cur = stack.pop()
+        for key, _ in ad._mutable_defaults:
+            val = cur.get(key)
+            if isinstance(val, _FactorySentinel):
+                cur[key] = val.factory()
+            elif val is cdict[key]['default']:
+                cur[key] = _copy_tree(val)
+        for key, kind, sub_ad in ad._nested:
+            if sub_ad._has_mutable_defaults:
+                _enqueue_nested_defaults(cur, cdict, key, kind, sub_ad, stack)
+    return root_dict
+
+
+def _wrap_dict(sub, d, stack):
+    if not isinstance(d, dict):
+        return d
+    if sub._nested:
+        stack.append((sub._nested, d))
+    return _bind_instance_data(sub.cls, sub._is_slotted, d)
 
 
 def _hydrate_field(cur, key, kind, sub, stack):
     val = cur.get(key)
     if val is None:
         return
-    sub_cls, sub_nested = sub.cls, sub._nested
     if kind == 'single':
-        inst = object.__new__(sub_cls)
-        inst.__dict__ = val
-        cur[key] = inst
-        if sub_nested:
-            stack.append((sub_nested, val))
-    elif kind == 'list':
-        items = []
-        for item in val:
-            inst = object.__new__(sub_cls)
-            inst.__dict__ = item
-            items.append(inst)
-            if sub_nested:
-                stack.append((sub_nested, item))
-        cur[key] = items
+        cur[key] = _wrap_dict(sub, val, stack)
+    elif kind == 'list' and isinstance(val, list):
+        cur[key] = [_wrap_dict(sub, item, stack) for item in val]
+    elif kind == 'aso' and isinstance(val, dict):
+        cur[key] = {k: _wrap_dict(sub, v, stack) for k, v in val.items()}
+
+
+def _unwrap_dict(v, sub_nested, stack):
+    if isinstance(v, dict):
+        d = dict(v)
+    elif _is_plain_instance(v):
+        d = _instance_to_shallow_dict(v)
     else:
-        mapped = {}
-        for k, v in val.items():
-            inst = object.__new__(sub_cls)
-            inst.__dict__ = v
-            mapped[k] = inst
-            if sub_nested:
-                stack.append((sub_nested, v))
-        cur[key] = mapped
+        return v
+    if sub_nested:
+        stack.append((sub_nested, d))
+    return d
 
 
 def _unwrap_field(cur, key, kind, sub_nested, stack):
@@ -219,74 +554,90 @@ def _unwrap_field(cur, key, kind, sub_nested, stack):
     if val is None:
         return
     if kind == 'single':
-        d = dict(val if isinstance(val, dict) else val.__dict__)
-        cur[key] = d
-        if sub_nested:
-            stack.append((sub_nested, d))
-    elif kind == 'list':
-        items = [dict(v if isinstance(v, dict) else v.__dict__) for v in val]
-        cur[key] = items
-        if sub_nested:
-            for d in items:
-                stack.append((sub_nested, d))
-    else:
-        mapped = {k: dict(v if isinstance(v, dict) else v.__dict__) for k, v in val.items()}
-        cur[key] = mapped
-        if sub_nested:
-            for d in mapped.values():
-                stack.append((sub_nested, d))
+        cur[key] = _unwrap_dict(val, sub_nested, stack)
+    elif kind == 'list' and isinstance(val, list):
+        cur[key] = [_unwrap_dict(v, sub_nested, stack) for v in val]
+    elif kind == 'aso' and isinstance(val, dict):
+        cur[key] = {k: _unwrap_dict(v, sub_nested, stack) for k, v in val.items()}
 
 
-class ClassAdaptor:
-    def __init__(self, cls, _localns=None):
-        if _localns is None:
-            _localns = sys._getframe(1).f_locals
-        adaptors, parsed, visiting, touched = {}, {}, set(), []
-        stack = [(cls, False)]
+def _build_adaptor_graph(adaptor_cls, cls, frames_box):
+    root_target = object.__new__(adaptor_cls)
+    adaptors, parsed, visiting, plans = {}, {}, set(), []
+    used_nested_dicts = set()
+    stack = [(cls, False)]
 
-        while stack:
-            cur_cls, ready = stack.pop()
-            if cur_cls in adaptors:
-                continue
-            if not ready:
-                touched.append(cur_cls)
-                parsed[cur_cls] = _parse_class_node(cur_cls, _localns, visiting, adaptors, stack)
-            else:
-                visiting.discard(cur_cls)
-                target = self if cur_cls is cls else object.__new__(ClassAdaptor)
-                adaptors[cur_cls] = _finalize_adaptor(target, cur_cls, parsed[cur_cls], adaptors)
+    while stack:
+        cur_cls, ready = stack.pop()
+        if cur_cls in adaptors:
+            continue
+        if not ready:
+            fields_and_plan = _parse_class_node(cur_cls, frames_box, visiting, adaptors, stack)
+            parsed[cur_cls] = fields_and_plan[0]
+            plans.append(fields_and_plan[1])
+        else:
+            visiting.discard(cur_cls)
+            target = root_target if cur_cls is cls else object.__new__(ClassAdaptor)
+            adaptors[cur_cls] = _finalize_adaptor(target, cur_cls, parsed[cur_cls], adaptors, used_nested_dicts)
 
-        for touched_cls in touched:
-            _commit_mro_constraints(touched_cls)
+    for plan in plans:
+        for base, base_to_cache, declared_names in plan:
+            _commit_base(base, base_to_cache, declared_names)
 
-    def validate(self, data):
-        return _validate(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    for compiled_cls, compiled_ad in adaptors.items():
+        if type(compiled_ad) is ClassAdaptor:
+            _CACHE[compiled_cls] = compiled_ad
+    return root_target
 
-    def scale(self, data):
-        return _scale(data if type(data) is dict else self.to_dict(data), self.counter_dict)
 
-    def _hydrate(self, validated):
-        root = object.__new__(self.cls)
-        root.__dict__ = validated
+class ClassAdaptor(Generic[T]):
+    def __new__(adaptor_cls, cls: Type[T]) -> 'ClassAdaptor[T]':
+        if adaptor_cls is ClassAdaptor:
+            try:
+                cached = _CACHE.get(cls)
+            except TypeError:
+                cached = None
+            if cached is not None:
+                return cached
+        frames_box = []
+        return _build_adaptor_graph(adaptor_cls, cls, frames_box)
+
+    @property
+    def cls(self) -> Type[T]:
+        return self._cls_ref()  # type: ignore[return-value]
+
+    def validate(self, data: Any) -> Dict[str, Any]:
+        out = _validate(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+        return _detach_mutable_defaults(self, out) if self._has_mutable_defaults else out
+
+    def scale(self, data: Any) -> Dict[str, Any]:
+        out = _scale(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+        return _detach_mutable_defaults(self, out) if self._has_mutable_defaults else out
+
+    def _hydrate(self, validated: Dict[str, Any]) -> T:
         if self._nested:
             stack = [(self._nested, validated)]
             while stack:
                 nested_specs, cur = stack.pop()
                 for key, kind, sub in nested_specs:
                     _hydrate_field(cur, key, kind, sub, stack)
-        return root
+        return _bind_instance_data(self.cls, self._is_slotted, validated)
 
-    def to_instance(self, data):
-        return self._hydrate(self._runner(data if type(data) is dict else self.to_dict(data), self.counter_dict))
+    def to_instance(self, data: Any) -> T:
+        out = self._runner(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+        if self._has_mutable_defaults:
+            _detach_mutable_defaults(self, out)
+        return self._hydrate(out)
 
     __call__ = to_instance
 
-    def to_dict(self, obj):
-        if not isinstance(obj, dict):
-            if not hasattr(obj, '__dict__'):
-                return obj
-            obj = obj.__dict__
-        root = dict(obj)
+    def to_dict(self, obj: Any) -> Dict[str, Any]:
+        if isinstance(obj, dict):
+            root = dict(obj)
+        elif _is_plain_instance(obj):
+            root = _instance_to_shallow_dict(obj)
+        else:
+            return obj
         if self._nested:
             stack = [(self._nested, root)]
             while stack:
@@ -296,5 +647,37 @@ class ClassAdaptor:
         return root
 
 
-def compile_class(cls):
-    return ClassAdaptor(cls, _localns=sys._getframe(1).f_locals).counter_dict
+ClassAdapter = ClassAdaptor
+
+
+def _get_adaptor(cls: Type[T]) -> ClassAdaptor[T]:
+    try:
+        return _CACHE[cls]
+    except (KeyError, TypeError):
+        return ClassAdaptor(cls)
+
+
+def compile_class(cls: Type[Any]) -> Dict[str, Any]:
+    return _copy_tree(_get_adaptor(cls).counter_dict, materialize=True)
+
+
+def validate_class(data: Any, cls: Type[Any]) -> Dict[str, Any]:
+    return _get_adaptor(cls).validate(data)
+
+
+def scale_class(data: Any, cls: Type[Any]) -> Dict[str, Any]:
+    return _get_adaptor(cls).scale(data)
+
+
+def to_instance(data: Any, cls: Type[T]) -> T:
+    return _get_adaptor(cls).to_instance(data)
+
+
+def to_dict(obj: Any, cls: Optional[Type[Any]] = None) -> Dict[str, Any]:
+    if cls is not None:
+        return _get_adaptor(cls).to_dict(obj)
+    if isinstance(obj, dict):
+        return dict(obj)
+    if _is_plain_instance(obj):
+        return _get_adaptor(type(obj)).to_dict(obj)
+    raise TypeError(f'Expected a plain instance or dict, got {type(obj).__name__}')
