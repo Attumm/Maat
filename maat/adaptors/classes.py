@@ -119,12 +119,16 @@ def _is_valid_schema_type(tp):
     )
 
 
+def _has_instance_dict(cls):
+    return any('__dict__' in b.__dict__ for b in cls.__mro__ if b is not object)
+
+
 def _is_nested_class(tp):
     return (
         _is_valid_schema_type(tp)
         and tp not in _TYPE_NAMES
         and tp.__name__ not in _maat_types
-        and (tp.__dictoffset__ != 0 or dataclasses.is_dataclass(tp))
+        and (_has_instance_dict(tp) or dataclasses.is_dataclass(tp))
     )
 
 
@@ -282,7 +286,7 @@ def _parse_dc_field(dc_field):
     cdict = None
     if dc_field.metadata:
         maat_meta = dc_field.metadata.get('maat')
-        cdict = dict(maat_meta) if isinstance(maat_meta, dict) else dict(dc_field.metadata)
+        cdict = (dict(maat_meta) or None) if isinstance(maat_meta, dict) else dict(dc_field.metadata)
     has_def, def_val = False, None
     if dc_field.default is not dataclasses.MISSING:
         has_def, def_val = True, _copy_tree(dc_field.default)
@@ -386,7 +390,7 @@ def _peek_mro_fields(cls, frames_box):
 
 
 def _check_descriptor_conflicts(cls, field_names):
-    is_slotted_dc = cls.__dictoffset__ == 0 and dataclasses.is_dataclass(cls)
+    is_slotted_dc = not _has_instance_dict(cls) and dataclasses.is_dataclass(cls)
     for base in cls.__mro__:
         if base is object:
             continue
@@ -418,7 +422,7 @@ def _commit_base(base, base_to_cache, declared_names):
 def _parse_class_node(cls, frames_box, visiting, adaptors, stack):
     if not _is_valid_schema_type(cls):
         raise TypeError(f'Expected a plain Python class, got {cls!r}')
-    if cls.__dictoffset__ == 0 and not dataclasses.is_dataclass(cls):
+    if not _has_instance_dict(cls) and not dataclasses.is_dataclass(cls):
         raise TypeError(f'{cls.__name__} defines __slots__ without __dict__ and cannot be hydrated via __dict__')
     visiting.add(cls)
     stack.append((cls, True))
@@ -478,7 +482,7 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
         counter_dict[name] = spec
 
     target._cls_ref = weakref.ref(cls)
-    target._is_slotted = cls.__dictoffset__ == 0
+    target._is_slotted = not _has_instance_dict(cls)
     target.counter_dict = counter_dict
     target._nested = tuple(nested)
     target._mutable_defaults = tuple(mut_defaults)

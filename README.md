@@ -719,6 +719,60 @@ except Invalid as exc:
 registered_transformation.pop("strip_title", None)
 ```
 
+### 7.5 Pydantic-Compatible Adapter (`BaseModel`, `Field`, `ConfigDict`, `TypeAdapter`, AI Tool Schemas, and FastAPI)
+
+When migrating or integrating with frameworks, AWS Lambda handlers, FastAPI routes, or LLM tool-calling pipelines that expect Pydantic's interface, Maat includes a zero-dependency 1:1 Pydantic-compatible adapter (`BaseModel`, `ConfigDict`, `Field`, `TypeAdapter`, `@field_validator`, `@model_validator`, `@pydantic_model`, and `ValidationError`) backed directly by Maat's engine:
+
+```python
+from typing import Literal
+from maat import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+
+
+class SearchHotelsTool(BaseModel):
+    """Search available hotels for an AI travel assistant."""
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    city: str = Field(min_length=2, max_length=64, description="Target city")
+    guests: int = Field(default=2, gt=0, le=16, description="Number of guests")
+    tier: Literal["budget", "standard", "luxury"] = "standard"
+    verified_only: bool = False
+
+    @field_validator("city")
+    @classmethod
+    def reject_placeholder(cls, v: str) -> str:
+        if v.lower() == "unknown":
+            raise ValueError("city must be known")
+        return v
+
+
+# 1. Lax coercion and default extra='ignore' match Pydantic v2 out of the box
+call = SearchHotelsTool.model_validate_json(
+    '{"city": "  Amsterdam  ", "guests": "3", "verified_only": "true", "extra_env": 1}'
+)
+assert call.city == "Amsterdam"
+assert call.guests == 3
+assert call.verified_only is True
+assert call.model_dump(exclude_unset=True) == {
+    "city": "Amsterdam",
+    "guests": 3,
+    "verified_only": True,
+}
+
+# 2. Generate JSON Schema or strict OpenAI / MCP function-calling tool definitions
+tool_def = SearchHotelsTool.model_tool_schema()
+assert tool_def["type"] == "function"
+assert tool_def["function"]["parameters"]["required"] == ["city"]
+
+# 3. 1:1 Pydantic v2 error codes and nested loc tuples (subclasses maat.Invalid and ValueError)
+try:
+    TypeAdapter(SearchHotelsTool).validate_python({"city": "A", "guests": 0})
+except ValidationError as exc:
+    assert [(e["type"], e["loc"]) for e in exc.errors()] == [
+        ("string_too_short", ("city",)),
+        ("greater_than", ("guests",)),
+    ]
+```
+
 ---
 
 ## 8. Extending Maat with Custom Validation Types (`maat.types`)
