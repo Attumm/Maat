@@ -10,7 +10,7 @@ import maat
 
 from maat.exceptions import Invalid
 
-from maat.validations import str_validation, float_validation, list_validation, dict_validation
+from maat.validations import str_validation, float_validation, list_validation, dict_validation, uuid_validation
 
 
 class Foo(str):
@@ -45,6 +45,12 @@ class TestHandleStrCast(unittest.TestCase):
         
         with self.assertRaisesRegex(Invalid, 'key: "None" contains invalid item "Foo": unable to convert from type  to str'):
             str_validation(val=Foo(), cast=True)
+
+class TestInvalidUUID(unittest.TestCase):
+
+    def test_message_has_key_and_value(self):
+        with self.assertRaisesRegex(Invalid, 'key: "id" contains invalid item "foo": invalid UUID4'):
+            uuid_validation(val='foo', key='id')
 
 
 if __name__ == '__main__':
