@@ -31,11 +31,18 @@ def str_validation(val, key=None, min_length=None, max_length=None, regex=None, 
     return val
 
 
-def int_validation(val, key=None, min_amount=None, max_amount=None, cast=None, *args, **kwargs):
+def _check_exclusive_bounds(val, key, gt, lt):
+    if gt is not None and val <= gt:
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": not greater than {gt}')
+    if lt is not None and val >= lt:
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": not less than {lt}')
+
+
+def int_validation(val, key=None, min_amount=None, max_amount=None, cast=None, gt=None, lt=None, *args, **kwargs):
     if cast:
         try:
             val = int(val)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type "{val}" to integer')
 
     if not isinstance(val, int):
@@ -47,10 +54,11 @@ def int_validation(val, key=None, min_amount=None, max_amount=None, cast=None, *
     if max_amount is not None and val > max_amount:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": integer is less then {max_amount}')
 
+    _check_exclusive_bounds(val, key, gt, lt)
     return val
 
 
-def float_validation(val, key=None, min_amount=None, max_amount=None, cast=None, *args, **kwargs):
+def float_validation(val, key=None, min_amount=None, max_amount=None, cast=None, gt=None, lt=None, *args, **kwargs):
     if cast:
         try:
             val = float(val)
@@ -66,6 +74,7 @@ def float_validation(val, key=None, min_amount=None, max_amount=None, cast=None,
     if max_amount is not None and val > max_amount:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": float is less then {max_amount}')
 
+    _check_exclusive_bounds(val, key, gt, lt)
     return val
 
 
