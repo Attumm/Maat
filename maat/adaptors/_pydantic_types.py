@@ -1,106 +1,133 @@
 import collections.abc as _cabc
 import dataclasses
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import decimal
 import enum
 import math
 import re
-from typing import Any, Dict, List, Literal, Optional, Tuple, TypeVar, Union, get_args, get_origin
+from typing import Any, Literal, TypeVar, get_args, get_origin
 from uuid import UUID
 
 from ..exceptions import Invalid
 from ..validations import types as _maat_types
-from ._pydantic_iso import (
-    _PydFieldError,
-    _PydMultiError,
-    parse_pyd_date,
-    parse_pyd_datetime,
-    parse_pyd_decimal,
-    parse_pyd_time,
-    parse_pyd_timedelta,
-    parse_pyd_uuid,
-    spec_to_json_schema as _spec_to_json_schema,
+from .classes import _NONE_TYPE, _UNION_ORIGINS, _FactorySentinel, _is_nested_class, _resolve_ref
+
+_WATERSHED = 20_000_000_000
+_I64_MIN, _I64_MAX = -9223372036854775808, 9223372036854775807
+_I64_FMIN, _I64_FMAX_EXCL = -9223372036854775808.0, 9223372036854775808.0
+_TRUE_STRS, _FALSE_STRS = {'true', '1', 'yes', 'on', 't', 'y'}, {'false', '0', 'no', 'off', 'f', 'n'}
+_NON_SEQ_ITER = (str, bytes, bytearray, _cabc.Mapping)
+_SEQ_ORIGINS, _MAP_ORIGINS = (list, set, frozenset, _cabc.Sequence), (dict, _cabc.Mapping)
+
+_INT_FLOAT_RE, _NUM_STR_RE = re.compile(r'^[+-]?\d+\.0+\Z'), re.compile(r'^[+-]?\d+(?:\.\d+)?\Z')
+_ISO_DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})\Z')
+_ISO_TIME_RE = re.compile(r'^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?\Z')
+_ISO_DT_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})(?:[Tt_ ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?\Z')
+_ISO_TD_RE = re.compile(r'^([+-])?P(?:(\d+)Y)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?\Z')
+_STR_TD_RE = re.compile(r'^([+-])?(?:(\d+) days?,? )?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?\Z')
+_UUID_HEX_RE = re.compile(r'^(?:[0-9a-fA-F]{32}|\{?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?)\Z')
+
+_SCALAR_JSON_TYPES = {
+    '__pyd_str__': {'type': 'string'}, '__pyd_bytes__': {'type': 'string', 'format': 'binary'},
+    '__pyd_int__': {'type': 'integer'}, '__pyd_float__': {'type': 'number'}, '__pyd_bool__': {'type': 'boolean'},
+    '__pyd_uuid__': {'type': 'string', 'format': 'uuid'}, '__pyd_datetime__': {'type': 'string', 'format': 'date-time'},
+    '__pyd_date__': {'type': 'string', 'format': 'date'}, '__pyd_time__': {'type': 'string', 'format': 'time'},
+    '__pyd_timedelta__': {'type': 'string', 'format': 'duration'}, '__pyd_decimal__': {'type': 'string'},
+    '__pyd_none__': {'type': 'null'}, '__pyd_any__': {},
+}
+_BOUND_CHECKS = (
+    ('ge', lambda n, b: n < b, 'greater_than_equal', 'greater than or equal to'),
+    ('gt', lambda n, b: n <= b, 'greater_than', 'greater than'),
+    ('le', lambda n, b: n > b, 'less_than_equal', 'less than or equal to'),
+    ('lt', lambda n, b: n >= b, 'less_than', 'less than'),
 )
-from .classes import _NONE_TYPE, _UNION_ORIGINS, _is_nested_class, _resolve_ref
-
-_TRUE_STRINGS = {'true', '1', 'yes', 'on', 't', 'y'}
-_FALSE_STRINGS = {'false', '0', 'no', 'off', 'f', 'n'}
-_NON_SEQ_ITERABLES = (str, bytes, bytearray, _cabc.Mapping)
-_INT_FLOAT_STR_RE = re.compile(r'^[+-]?\d+\.0+\Z')
-_STRICT_INT_STR_RE = re.compile(r'^[+-]?\d+\Z')
-_I64_MAX_EXCLUSIVE = 9223372036854775808.0
-_I64_MIN_INCLUSIVE = -9223372036854775808.0
-
-_SEQ_ORIGINS = (list, set, frozenset, _cabc.Sequence)
-_MAP_ORIGINS = (dict, _cabc.Mapping)
-
-
-def _err_to_list(exc: Invalid, prefix: Tuple[Union[str, int], ...]) -> List[Dict[str, Any]]:
-    if isinstance(exc, _PydMultiError):
-        return [{**e, 'loc': (*prefix, *e['loc'])} for e in exc.errors]
-    return [exc.to_dict(prefix)]  # type: ignore[attr-defined]
-
-
-def _format_expected(items: Tuple[Any, ...]) -> str:
-    parts = [repr(x) for x in items]
-    return parts[0] if len(parts) == 1 else (', '.join(parts[:-1]) + ' or ' + parts[-1])
+_CONTAINER_META = {
+    'list': (list, 'list_type', 'list', 'List'), 'tuple': (tuple, 'tuple_type', 'tuple', 'Tuple'),
+    'set': (set, 'set_type', 'set', 'Set'), 'frozenset': (frozenset, 'frozen_set_type', 'frozenset', 'FrozenSet'),
+}
+_DIRECT_TYPE_MAP = {
+    str: '__pyd_str__', bytes: '__pyd_bytes__', int: '__pyd_int__', float: '__pyd_float__', bool: '__pyd_bool__',
+    UUID: '__pyd_uuid__', datetime: '__pyd_datetime__', date: '__pyd_date__', time: '__pyd_time__',
+    timedelta: '__pyd_timedelta__', decimal.Decimal: '__pyd_decimal__', _NONE_TYPE: '__pyd_none__',
+    None: '__pyd_none__', Any: '__pyd_any__', object: '__pyd_any__',
+}
+_EXACT_MATCHERS = {
+    '__pyd_int__': lambda v: isinstance(v, int) and not isinstance(v, bool), '__pyd_float__': lambda v: isinstance(v, float),
+    '__pyd_bool__': lambda v: isinstance(v, bool), '__pyd_str__': lambda v: isinstance(v, str),
+    '__pyd_bytes__': lambda v: isinstance(v, bytes), '__pyd_uuid__': lambda v: isinstance(v, UUID),
+    '__pyd_datetime__': lambda v: isinstance(v, datetime), '__pyd_date__': lambda v: type(v) is date,
+    '__pyd_time__': lambda v: isinstance(v, time), '__pyd_timedelta__': lambda v: isinstance(v, timedelta),
+    '__pyd_decimal__': lambda v: isinstance(v, decimal.Decimal), '__pyd_none__': lambda v: v is None,
+}
+_ORIGIN_LABELS = {list: 'list', set: 'set', frozenset: 'frozenset', tuple: 'tuple', dict: 'dict', _cabc.Sequence: 'list', _cabc.Mapping: 'dict'}
+_SCALAR_UNION_LABELS = {decimal.Decimal: 'decimal', UUID: 'uuid', _NONE_TYPE: 'none', None: 'none'}
 
 
-def _match_literal_choice(val: Any, choices: Tuple[Any, ...], strict: bool) -> Tuple[bool, Any]:
+class _PydFieldError(Invalid):
+    def __init__(self, err_type, msg, input_val, ctx=None, sub_loc=()):
+        super().__init__(msg)
+        self.err_type, self.err_msg, self.input_val, self.ctx, self.sub_loc = err_type, msg, input_val, ctx, sub_loc
+
+    def to_dict(self, base_loc):
+        return {'type': self.err_type, 'loc': (*base_loc, *self.sub_loc), 'msg': self.err_msg, 'input': self.input_val, **({'ctx': dict(self.ctx)} if self.ctx is not None else {})}
+
+
+class _PydMultiError(Invalid):
+    def __init__(self, errors):
+        super().__init__('multiple validation errors')
+        self.errors = errors
+
+
+def _err_to_list(exc, prefix):
+    return [{**e, 'loc': (*prefix, *e['loc'])} for e in exc.errors] if isinstance(exc, _PydMultiError) else [exc.to_dict(prefix)]
+
+
+def _decode_utf8(raw):
+    if isinstance(raw, str):
+        try:
+            raw.encode('utf-8')
+        except UnicodeEncodeError as exc:
+            raise _PydFieldError('string_unicode', 'Input should be a valid string, unable to parse raw data as a unicode string', raw) from exc
+        return raw
+    return raw.decode('utf-8', 'replace')
+
+
+def _match_literal_choice(val, choices, strict):
+    if isinstance(val, decimal.Decimal) and val.is_nan():
+        return False, None
     for c in choices:
-        if val == c and type(val) is type(c):
+        if type(val) is type(c) and val == c:
             return True, c
     if not strict and isinstance(val, (int, bool)):
-        ival = int(val)
         for c in choices:
-            if type(c) is int and c == ival:
+            if type(c) is int and c == int(val):
                 return True, c
     return False, None
 
 
-def _check_literal_values(
-    val: Any,
-    raw_val: Any,
-    choices: Tuple[Any, ...],
-    strict: bool = False,
-    err_type: str = 'literal_error',
-) -> Any:
+def _check_literal_values(val, raw_val, choices, strict=False, err_type='literal_error'):
     matched, out = _match_literal_choice(val, choices, strict)
     if matched:
         return out
-    exp = _format_expected(choices)
+    if err_type == 'literal_error' and isinstance(val, int) and not isinstance(val, bool) and not (_I64_MIN <= val <= _I64_MAX) and any(type(c) is int for c in choices):
+        raise _PydFieldError('int_parsing_size', 'Input should be a valid integer, unable to parse a number outside 64-bit range', raw_val)
+    parts = [repr(x) for x in choices]
+    exp = parts[0] if len(parts) == 1 else (', '.join(parts[:-1]) + ' or ' + parts[-1])
     raise _PydFieldError(err_type, f'Input should be {exp}', raw_val, {'expected': exp})
 
 
-def _is_valid_multiple(num: Union[int, float, decimal.Decimal], mult: Union[int, float]) -> bool:
-    if isinstance(num, int) and isinstance(mult, int):
-        return (num % mult) == 0
-    d_num = num if isinstance(num, decimal.Decimal) else decimal.Decimal(str(num))
-    return not (d_num.is_nan() or d_num.is_infinite()) and (d_num % decimal.Decimal(str(mult))) == 0
+def _check_num_bounds(num, raw_val, ge=None, gt=None, le=None, lt=None, multiple_of=None):
+    if multiple_of is not None:
+        ok_m = ((num % multiple_of) == 0) if (isinstance(num, int) and isinstance(multiple_of, int)) else (not (d := (num if isinstance(num, decimal.Decimal) else decimal.Decimal(str(num)))).is_nan() and not d.is_infinite() and (d % decimal.Decimal(str(multiple_of))) == 0)
+        if not ok_m:
+            raise _PydFieldError('multiple_of', f'Input should be a multiple of {multiple_of}', raw_val, {'multiple_of': multiple_of})
+    bounds = {'ge': ge, 'gt': gt, 'le': le, 'lt': lt}
+    for key, bad_fn, code, phrase in _BOUND_CHECKS:
+        if bounds[key] is not None and bad_fn(num, bounds[key]):
+            raise _PydFieldError(code, f'Input should be {phrase} {bounds[key]}', raw_val, {key: bounds[key]})
 
 
-def _check_num_bounds(
-    num: Union[int, float, decimal.Decimal],
-    raw_val: Any,
-    ge: Optional[Union[int, float]] = None,
-    gt: Optional[Union[int, float]] = None,
-    le: Optional[Union[int, float]] = None,
-    lt: Optional[Union[int, float]] = None,
-    multiple_of: Optional[Union[int, float]] = None,
-) -> None:
-    if ge is not None and num < ge:
-        raise _PydFieldError('greater_than_equal', f'Input should be greater than or equal to {ge}', raw_val, {'ge': ge})
-    if gt is not None and num <= gt:
-        raise _PydFieldError('greater_than', f'Input should be greater than {gt}', raw_val, {'gt': gt})
-    if le is not None and num > le:
-        raise _PydFieldError('less_than_equal', f'Input should be less than or equal to {le}', raw_val, {'le': le})
-    if lt is not None and num >= lt:
-        raise _PydFieldError('less_than', f'Input should be less than {lt}', raw_val, {'lt': lt})
-    if multiple_of is not None and not _is_valid_multiple(num, multiple_of):
-        raise _PydFieldError('multiple_of', f'Input should be a multiple of {multiple_of}', raw_val, {'multiple_of': multiple_of})
-
-
-def _coerce_str_input(val: Any, strict: bool, coerce_numbers: bool) -> str:
+def _coerce_str(val, strict, coerce_num):
     if isinstance(val, str):
         return val if type(val) is str else str(val)
     if not strict:
@@ -109,48 +136,27 @@ def _coerce_str_input(val: Any, strict: bool, coerce_numbers: bool) -> str:
                 return bytes(val).decode('utf-8')
             except UnicodeDecodeError as exc:
                 raise _PydFieldError('string_unicode', 'Input should be a valid string, unable to parse raw data as a unicode string', val) from exc
-        if coerce_numbers and isinstance(val, (int, float)) and not isinstance(val, bool):
-            if not (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
-                return str(val)
+        if isinstance(val, enum.Enum):
+            return str(val.value)
+        if coerce_num and isinstance(val, (int, float)) and not isinstance(val, bool) and not (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+            return str(val)
     raise _PydFieldError('string_type', 'Input should be a valid string', val)
 
 
-def _pyd_str(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    strip_ws: bool = False,
-    coerce_numbers_to_str: bool = False,
-    min_length: Optional[int] = None,
-    max_length: Optional[int] = None,
-    regex: Optional[str] = None,
-    choices: Optional[Tuple[Any, ...]] = None,
-    **kw: Any,
-) -> str:
-    s = _coerce_str_input(val, strict, coerce_numbers_to_str)
-    if strip_ws:
-        s = s.strip()
+def _pyd_str(val, key=None, strict=False, strip_ws=False, coerce_numbers_to_str=False, min_length=None, max_length=None, regex=None, choices=None, **kw):
+    s = _coerce_str(val, strict, coerce_numbers_to_str)
+    s = s.strip() if strip_ws else s
     if min_length is not None and len(s) < min_length:
         raise _PydFieldError('string_too_short', f'String should have at least {min_length} characters', val, {'min_length': min_length})
     if max_length is not None and len(s) > max_length:
         raise _PydFieldError('string_too_long', f'String should have at most {max_length} characters', val, {'max_length': max_length})
     if regex is not None and not re.search(regex, s):
         raise _PydFieldError('string_pattern_mismatch', f"String should match pattern '{regex}'", val, {'pattern': regex})
-    if choices is not None:
-        _check_literal_values(s, val, tuple(choices), strict=True)
-    return s
+    return _check_literal_values(s, val, tuple(choices), strict=True) if choices is not None else s
 
 
-def _pyd_bytes(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    min_length: Optional[int] = None,
-    max_length: Optional[int] = None,
-    **kw: Any,
-) -> bytes:
-    if isinstance(val, (bytes, bytearray)):
+def _pyd_bytes(val, key=None, strict=False, from_json=False, min_length=None, max_length=None, **kw):
+    if isinstance(val, bytes) or (not strict and isinstance(val, bytearray)):
         b = val if type(val) is bytes else bytes(val)
     elif ((not strict) or from_json) and isinstance(val, str):
         try:
@@ -166,93 +172,70 @@ def _pyd_bytes(
     return b
 
 
-def _parse_int_str(val: Union[str, bytes, bytearray]) -> int:
+def _parse_int_str(val):
+    _decode_utf8(val) if isinstance(val, str) else None
     try:
         return int(val)
     except ValueError:
-        s = (val if isinstance(val, str) else bytes(val).decode('utf-8', 'ignore')).strip()
-        if _INT_FLOAT_STR_RE.match(s):
+        s = (val if isinstance(val, str) else val.decode('utf-8', 'ignore')).strip()
+        if _INT_FLOAT_RE.match(s):
             return int(s.split('.', 1)[0])
         raise _PydFieldError('int_parsing', 'Input should be a valid integer, unable to parse string as an integer', val) from None
 
 
-def _coerce_int(val: Any, strict: bool) -> int:
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val if type(val) is int else int(val)
-    if strict:
-        raise _PydFieldError('int_type', 'Input should be a valid integer', val)
-    if isinstance(val, bool):
-        return int(val)
-    if isinstance(val, float):
-        if math.isnan(val) or math.isinf(val):
+def _num_to_int_lax(val):
+    if isinstance(val, decimal.Decimal):
+        if val.is_nan() or val.is_infinite():
             raise _PydFieldError('finite_number', 'Input should be a finite number', val)
-        if val >= _I64_MAX_EXCLUSIVE or val < _I64_MIN_INCLUSIVE:
-            raise _PydFieldError('int_parsing_size', 'Input should be a valid integer, unable to parse a number outside 64-bit range', val)
-        if not val.is_integer():
+        if val != int(val):
             raise _PydFieldError('int_from_float', 'Input should be a valid integer, got a number with a fractional part', val)
         return int(val)
-    if isinstance(val, (str, bytes, bytearray)):
-        return _parse_int_str(val)
-    raise _PydFieldError('int_type', 'Input should be a valid integer', val)
+    if math.isnan(val) or math.isinf(val):
+        raise _PydFieldError('finite_number', 'Input should be a finite number', val)
+    if val >= _I64_FMAX_EXCL or val < _I64_FMIN:
+        raise _PydFieldError('int_parsing_size', 'Input should be a valid integer, unable to parse a number outside 64-bit range', val)
+    if not val.is_integer():
+        raise _PydFieldError('int_from_float', 'Input should be a valid integer, got a number with a fractional part', val)
+    return int(val)
 
 
-def _pyd_int(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    min_amount: Optional[Union[int, float]] = None,
-    max_amount: Optional[Union[int, float]] = None,
-    gt: Optional[Union[int, float]] = None,
-    lt: Optional[Union[int, float]] = None,
-    multiple_of: Optional[Union[int, float]] = None,
-    choices: Optional[Tuple[Any, ...]] = None,
-    **kw: Any,
-) -> int:
-    num = _coerce_int(val, strict)
+def _pyd_int(val, key=None, strict=False, min_amount=None, max_amount=None, gt=None, lt=None, multiple_of=None, choices=None, **kw):
+    if isinstance(val, int) and not isinstance(val, bool):
+        num = val if type(val) is int else int(val)
+    elif not strict and isinstance(val, bool):
+        num = int(val)
+    elif not strict and isinstance(val, (float, decimal.Decimal)):
+        num = _num_to_int_lax(val)
+    elif not strict and isinstance(val, (str, bytes)):
+        num = _parse_int_str(val)
+    else:
+        raise _PydFieldError('int_type', 'Input should be a valid integer', val)
     _check_num_bounds(num, val, min_amount, gt, max_amount, lt, multiple_of)
-    if choices is not None:
-        _check_literal_values(num, val, tuple(choices), strict=True)
-    return num
+    return _check_literal_values(num, val, tuple(choices), strict=True) if choices is not None else num
 
 
-def _int_to_float(val: int, from_json: bool) -> float:
-    try:
-        return float(val)
-    except OverflowError as exc:
-        if from_json:
-            return float('inf') if val > 0 else float('-inf')
-        raise _PydFieldError('float_type', 'Input should be a valid number', val) from exc
-
-
-def _coerce_float(val: Any, strict: bool, from_json: bool) -> float:
+def _coerce_float(val, strict, from_json):
     if isinstance(val, float):
         return val if type(val) is float else float(val)
     if isinstance(val, int) and not isinstance(val, bool):
-        return _int_to_float(val, from_json)
-    if not strict:
-        if isinstance(val, bool):
+        try:
             return float(val)
-        if isinstance(val, (str, bytes, bytearray)):
-            try:
-                return float(val)
-            except ValueError as exc:
-                raise _PydFieldError('float_parsing', 'Input should be a valid number, unable to parse string as a number', val) from exc
+        except OverflowError as exc:
+            if from_json:
+                return float('inf') if val > 0 else float('-inf')
+            raise _PydFieldError('float_type', 'Input should be a valid number', val) from exc
+    if isinstance(val, decimal.Decimal) or (not strict and isinstance(val, bool)):
+        return float(val)
+    if not strict and isinstance(val, (str, bytes)):
+        _decode_utf8(val) if isinstance(val, str) else None
+        try:
+            return float(val)
+        except ValueError as exc:
+            raise _PydFieldError('float_parsing', 'Input should be a valid number, unable to parse string as a number', val) from exc
     raise _PydFieldError('float_type', 'Input should be a valid number', val)
 
 
-def _pyd_float(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    allow_inf_nan: bool = True,
-    min_amount: Optional[Union[int, float]] = None,
-    max_amount: Optional[Union[int, float]] = None,
-    gt: Optional[Union[int, float]] = None,
-    lt: Optional[Union[int, float]] = None,
-    multiple_of: Optional[Union[int, float]] = None,
-    **kw: Any,
-) -> float:
+def _pyd_float(val, key=None, strict=False, from_json=False, allow_inf_nan=True, min_amount=None, max_amount=None, gt=None, lt=None, multiple_of=None, **kw):
     num = _coerce_float(val, strict, from_json)
     if not allow_inf_nan and (math.isnan(num) or math.isinf(num)):
         raise _PydFieldError('finite_number', 'Input should be a finite number', val)
@@ -260,185 +243,270 @@ def _pyd_float(
     return num
 
 
-def _pyd_bool(val: Any, key: Any = None, strict: bool = False, **kw: Any) -> bool:
+def _num_to_i64_bool(val):
+    if isinstance(val, int):
+        return val if (_I64_MIN <= val <= _I64_MAX) else None
+    if isinstance(val, float):
+        return None if (math.isnan(val) or math.isinf(val) or not val.is_integer() or val >= _I64_FMAX_EXCL or val < _I64_FMIN) else int(val)
+    return int(val) if (not val.is_nan() and not val.is_infinite() and val == int(val) and _I64_MIN <= int(val) <= _I64_MAX) else None
+
+
+def _pyd_bool(val, key=None, strict=False, **kw):
     if isinstance(val, bool):
         return val
-    if not strict:
-        if isinstance(val, (int, float)):
-            if val in (0, 1):
-                return bool(val)
-            raise _PydFieldError('bool_parsing', 'Input should be a valid boolean, unable to interpret input', val)
-        if isinstance(val, (str, bytes, bytearray)):
-            s = (bytes(val).decode('utf-8', 'ignore') if not isinstance(val, str) else val).lower()
-            if s in _TRUE_STRINGS:
-                return True
-            if s in _FALSE_STRINGS:
-                return False
-            raise _PydFieldError('bool_parsing', 'Input should be a valid boolean, unable to interpret input', val)
+    if not strict and isinstance(val, (int, float, decimal.Decimal)):
+        ival = _num_to_i64_bool(val)
+        if ival is None:
+            raise _PydFieldError('bool_type', 'Input should be a valid boolean', val)
+        if ival in (0, 1):
+            return bool(ival)
+        raise _PydFieldError('bool_parsing', 'Input should be a valid boolean, unable to interpret input', val)
+    if not strict and isinstance(val, (str, bytes)):
+        s = _decode_utf8(val).lower()
+        if s in _TRUE_STRS or s in _FALSE_STRS:
+            return s in _TRUE_STRS
+        raise _PydFieldError('bool_parsing', 'Input should be a valid boolean, unable to interpret input', val)
     raise _PydFieldError('bool_type', 'Input should be a valid boolean', val)
 
 
-def _pyd_uuid(val: Any, key: Any = None, strict: bool = False, from_json: bool = False, **kw: Any) -> UUID:
-    return parse_pyd_uuid(val, strict=strict, from_json=from_json)
+def _parse_tz(z_flag, sign, hh_s, mm_s):
+    if z_flag or not sign:
+        return timezone.utc if z_flag else None
+    hh, mm = int(hh_s or '0'), int(mm_s or '0')
+    if hh > 23 or mm > 59:
+        raise ValueError('timezone offset out of range')
+    return timezone(timedelta(minutes=(1 if sign == '+' else -1) * (hh * 60 + mm)))
 
 
-def _pyd_datetime(val: Any, key: Any = None, strict: bool = False, from_json: bool = False, **kw: Any) -> datetime:
-    return parse_pyd_datetime(val, strict=strict, from_json=from_json)
+def _parse_iso_dt(s):
+    m = _ISO_DT_RE.match(s)
+    if not m:
+        return None
+    yy, mo, dd, hh, mm, ss_s, frac, z_f, sign, tzh, tzm = m.groups()
+    return datetime(int(yy), int(mo), int(dd)) if hh is None else datetime(int(yy), int(mo), int(dd), int(hh), int(mm), int(ss_s or '0'), int(frac[:6].ljust(6, '0')) if frac else 0, tzinfo=_parse_tz(z_f, sign, tzh, tzm))
 
 
-def _pyd_date(val: Any, key: Any = None, strict: bool = False, from_json: bool = False, **kw: Any) -> date:
-    return parse_pyd_date(val, strict=strict, from_json=from_json)
+def _num_to_f64(num, tp_err, parse_err, label, raw_val):
+    try:
+        fnum = float(num)
+    except OverflowError as exc:
+        raise _PydFieldError(tp_err, f'Input should be a valid {label}', raw_val) from exc
+    if math.isnan(fnum) or math.isinf(fnum):
+        raise _PydFieldError(parse_err, f'Input should be a valid {label}', raw_val)
+    return fnum
 
 
-def _pyd_time(val: Any, key: Any = None, strict: bool = False, from_json: bool = False, **kw: Any) -> time:
-    return parse_pyd_time(val, strict=strict, from_json=from_json)
+def _epoch_to_dt(num, tp_err, parse_err, label, raw_val):
+    fnum = _num_to_f64(num, tp_err, parse_err, label, raw_val)
+    try:
+        return datetime.fromtimestamp((fnum / 1000.0) if abs(fnum) > _WATERSHED else fnum, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise _PydFieldError(parse_err, f'Input should be a valid {label}, {exc}', raw_val) from exc
 
 
-def _pyd_timedelta(val: Any, key: Any = None, strict: bool = False, from_json: bool = False, **kw: Any) -> timedelta:
-    return parse_pyd_timedelta(val, strict=strict, from_json=from_json)
+def _midnight_date(dt_val, raw_val):
+    if dt_val.hour == 0 and dt_val.minute == 0 and dt_val.second == 0 and dt_val.microsecond == 0:
+        return dt_val.date()
+    raise _PydFieldError('date_from_datetime_inexact', 'Datetimes provided to dates should have zero time - e.g. be exact dates', raw_val)
 
 
-def _pyd_decimal(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    min_amount: Optional[Union[int, float]] = None,
-    max_amount: Optional[Union[int, float]] = None,
-    gt: Optional[Union[int, float]] = None,
-    lt: Optional[Union[int, float]] = None,
-    multiple_of: Optional[Union[int, float]] = None,
-    **kw: Any,
-) -> decimal.Decimal:
-    num = parse_pyd_decimal(val, strict=strict, from_json=from_json)
+def _pyd_datetime(val, key=None, strict=False, from_json=False, **kw):
+    if isinstance(val, datetime):
+        return val
+    if not strict and type(val) is date:
+        return datetime(val.year, val.month, val.day)
+    if not strict and isinstance(val, (int, float, decimal.Decimal)) and not isinstance(val, bool):
+        return _epoch_to_dt(val, 'datetime_type', 'datetime_parsing', 'datetime', val)
+    if (from_json and isinstance(val, str)) if strict else isinstance(val, (str, bytes)):
+        s = _decode_utf8(val)
+        try:
+            parsed = _parse_iso_dt(s)
+        except ValueError as exc:
+            raise _PydFieldError('datetime_from_date_parsing', f'Input should be a valid datetime or date, {exc}', val, {'error': str(exc)}) from exc
+        if parsed is not None:
+            return parsed
+        if not strict and _NUM_STR_RE.match(s):
+            return _epoch_to_dt(float(s) if '.' in s else int(s), 'datetime_type', 'datetime_parsing', 'datetime', val)
+        raise _PydFieldError('datetime_from_date_parsing', 'Input should be a valid datetime or date', val)
+    raise _PydFieldError('datetime_type', 'Input should be a valid datetime', val)
+
+
+def _parse_date_str(s, strict, val):
+    m = _ISO_DATE_RE.match(s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError as exc:
+            raise _PydFieldError('date_from_datetime_parsing', f'Input should be a valid date or datetime, {exc}', val, {'error': str(exc)}) from exc
+    if not strict:
+        dt_val = _parse_iso_dt(s)
+        if dt_val is not None:
+            return _midnight_date(dt_val, val)
+        if _NUM_STR_RE.match(s):
+            return _midnight_date(_epoch_to_dt(float(s) if '.' in s else int(s), 'date_type', 'date_from_datetime_parsing', 'date', val), val)
+    raise _PydFieldError('date_from_datetime_parsing', 'Input should be a valid date or datetime', val)
+
+
+def _pyd_date(val, key=None, strict=False, from_json=False, **kw):
+    if type(val) is date:
+        return val
+    if not strict and isinstance(val, datetime):
+        return _midnight_date(val, val)
+    if not strict and isinstance(val, (int, float, decimal.Decimal)) and not isinstance(val, bool):
+        return _midnight_date(_epoch_to_dt(val, 'date_type', 'date_from_datetime_parsing', 'date', val), val)
+    if (from_json and isinstance(val, str)) if strict else isinstance(val, (str, bytes)):
+        return _parse_date_str(_decode_utf8(val), strict, val)
+    raise _PydFieldError('date_type', 'Input should be a valid date', val)
+
+
+def _pyd_time(val, key=None, strict=False, from_json=False, **kw):
+    if isinstance(val, time):
+        return val
+    if not strict and isinstance(val, (int, float, decimal.Decimal)) and not isinstance(val, bool):
+        fval = _num_to_f64(val, 'time_type', 'time_parsing', 'time', val)
+        if fval < 0 or fval >= 86400:
+            raise _PydFieldError('time_parsing', 'Input should be in a valid time range', val)
+        hh, rem = divmod(int(round(fval * 1_000_000)), 3_600_000_000)
+        mm, rem = divmod(rem, 60_000_000)
+        return time(hh, mm, *(divmod(rem, 1_000_000)), tzinfo=timezone.utc)
+    if (from_json and isinstance(val, str)) if strict else isinstance(val, (str, bytes)):
+        m = _ISO_TIME_RE.match(_decode_utf8(val))
+        if m:
+            hh, mm, ss_s, frac, z_f, sign, tzh, tzm = m.groups()
+            try:
+                return time(int(hh), int(mm), int(ss_s or '0'), int(frac[:6].ljust(6, '0')) if frac else 0, tzinfo=_parse_tz(z_f, sign, tzh, tzm))
+            except ValueError as exc:
+                raise _PydFieldError('time_parsing', f'Input should be a valid time, {exc}', val, {'error': str(exc)}) from exc
+        raise _PydFieldError('time_parsing', 'Input should be a valid time', val)
+    raise _PydFieldError('time_type', 'Input should be a valid time', val)
+
+
+def _make_td(secs, val):
+    try:
+        return timedelta(seconds=secs)
+    except OverflowError as exc:
+        raise _PydFieldError('time_delta_parsing', f'Input should be a valid timedelta, {exc}', val) from exc
+
+
+def _parse_td_str(s, val):
+    m = _ISO_TD_RE.match(s)
+    if m and any(m.groups()[1:]):
+        sign, yrs, days, hrs, mins, secs = m.groups()
+        return _make_td((-1 if sign == '-' else 1) * ((int(yrs or 0) * 365 + int(days or 0)) * 86400 + int(hrs or 0) * 3600 + int(mins or 0) * 60 + float(secs or 0)), val)
+    sm = _STR_TD_RE.match(s)
+    if sm and int(sm.group(4)) < 60 and int(sm.group(5)) < 60:
+        sign, days, hrs, mins, secs, frac = sm.groups()
+        us = int(frac[:6].ljust(6, '0')) if frac else 0
+        return _make_td((-1 if sign == '-' else 1) * (int(days or 0) * 86400 + int(hrs) * 3600 + int(mins) * 60 + int(secs) + us / 1_000_000.0), val)
+    raise _PydFieldError('time_delta_parsing', 'Input should be a valid timedelta', val)
+
+
+def _pyd_timedelta(val, key=None, strict=False, from_json=False, **kw):
+    if isinstance(val, timedelta):
+        return val
+    if not strict and isinstance(val, (int, float, decimal.Decimal)):
+        return _make_td(_num_to_f64(val, 'time_delta_type', 'time_delta_parsing', 'time_delta', val), val)
+    if (from_json and isinstance(val, str)) if strict else isinstance(val, (str, bytes)):
+        return _parse_td_str(_decode_utf8(val), val)
+    raise _PydFieldError('time_delta_type', 'Input should be a valid timedelta', val)
+
+
+def _pyd_uuid(val, key=None, strict=False, from_json=False, **kw):
+    if isinstance(val, UUID):
+        return val
+    if strict and not from_json:
+        raise _PydFieldError('is_instance_of', 'Input should be an instance of UUID', val, {'class': 'UUID'})
+    if not strict and isinstance(val, bytes) and len(val) == 16:
+        return UUID(bytes=val)
+    if (from_json and isinstance(val, str)) if strict else isinstance(val, (str, bytes)):
+        s = _decode_utf8(val)
+        if _UUID_HEX_RE.match(s):
+            return UUID(s)
+        raise _PydFieldError('uuid_parsing', 'Input should be a valid UUID', val)
+    raise _PydFieldError('uuid_type', 'UUID input should be a string, bytes or UUID object', val)
+
+
+def _parse_dec_str(val):
+    try:
+        d = decimal.Decimal(val.strip())
+    except decimal.InvalidOperation as exc:
+        raise _PydFieldError('decimal_parsing', 'Input should be a valid decimal', val) from exc
+    if d.is_nan() or d.is_infinite():
+        raise _PydFieldError('finite_number', 'Input should be a finite number', val)
+    return d
+
+
+def _coerce_decimal(val, strict, from_json):
+    if isinstance(val, decimal.Decimal):
+        if val.is_nan() or val.is_infinite():
+            raise _PydFieldError('finite_number', 'Input should be a finite number', val)
+        return val
+    if strict and not from_json:
+        raise _PydFieldError('is_instance_of', 'Input should be an instance of Decimal', val, {'class': 'Decimal'})
+    if isinstance(val, int) and not isinstance(val, bool):
+        return decimal.Decimal(val)
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            raise _PydFieldError('finite_number', 'Input should be a finite number', val)
+        return decimal.Decimal(str(val))
+    if isinstance(val, str):
+        return _parse_dec_str(val)
+    raise _PydFieldError('decimal_type', 'Input should be a valid decimal', val)
+
+
+def _pyd_decimal(val, key=None, strict=False, from_json=False, min_amount=None, max_amount=None, gt=None, lt=None, multiple_of=None, **kw):
+    num = _coerce_decimal(val, strict, from_json)
     _check_num_bounds(num, val, min_amount, gt, max_amount, lt, multiple_of)
     return num
 
 
-def _pyd_none(val: Any, key: Any = None, **kw: Any) -> None:
+def _pyd_none(val, key=None, **kw):
     if val is None:
         return None
     raise _PydFieldError('none_required', 'Input should be None', val)
 
 
-def _pyd_literal(
-    val: Any,
-    key: Any = None,
-    choices: Tuple[Any, ...] = (),
-    strict: bool = False,
-    **kw: Any,
-) -> Any:
-    return _check_literal_values(val, val, choices, strict=strict, err_type='literal_error')
-
-
-def _try_int_enum_str(enum_cls: Any, val: Any) -> Optional[Any]:
-    if issubclass(enum_cls, int) and isinstance(val, (str, bytes, bytearray)):
-        s = (val if isinstance(val, str) else bytes(val).decode('utf-8', 'ignore')).strip()
-        if _STRICT_INT_STR_RE.match(s):
-            try:
-                return enum_cls(int(s))
-            except ValueError:
-                return None
+def _try_int_enum_str(enum_cls, val):
+    if issubclass(enum_cls, int) and isinstance(val, (str, bytes)):
+        try:
+            return enum_cls(_parse_int_str(val))
+        except (_PydFieldError, ValueError):
+            return None
     return None
 
 
-def _pyd_enum(
-    val: Any,
-    key: Any = None,
-    enum_cls: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    **kw: Any,
-) -> Any:
+def _pyd_enum(val, key=None, enum_cls=None, strict=False, from_json=False, **kw):
     if isinstance(val, enum_cls):
         return val
-    if (not strict) or from_json:
-        try:
-            return enum_cls(val)
-        except ValueError:
-            if not strict:
-                coerced = _try_int_enum_str(enum_cls, val)
-                if coerced is not None:
-                    return coerced
-    choices = tuple(m.value for m in enum_cls)
-    exp = _format_expected(choices)
+    if strict and not from_json:
+        raise _PydFieldError('is_instance_of', f'Input should be an instance of {enum_cls.__name__}', val, {'class': enum_cls.__name__})
+    if issubclass(enum_cls, int) and isinstance(val, int) and not (_I64_MIN <= val <= _I64_MAX):
+        raise _PydFieldError('int_parsing_size', 'Input should be a valid integer, unable to parse a number outside 64-bit range', val)
+    try:
+        return enum_cls(val)
+    except ValueError:
+        coerced = None if strict else _try_int_enum_str(enum_cls, val)
+        if coerced is not None:
+            return coerced
+    parts = [repr(m.value) for m in enum_cls]
+    exp = parts[0] if len(parts) == 1 else (', '.join(parts[:-1]) + ' or ' + parts[-1])
     raise _PydFieldError('enum', f'Input should be {exp}', val, {'expected': exp})
 
 
-def _pyd_any(val: Any, key: Any = None, **kw: Any) -> Any:
-    return val
-
-
-def _pyd_model_field(
-    val: Any,
-    key: Any = None,
-    sub_pa: Any = None,
-    strict_override: Optional[bool] = None,
-    from_json: bool = False,
-    from_attributes: Optional[bool] = None,
-    context: Any = None,
-    **kw: Any,
-) -> Any:
-    return sub_pa._validate_raw_for_container(
-        val,
-        strict=strict_override,
-        from_json=from_json,
-        from_attributes=from_attributes,
-        context=context,
-    )
-
-
-def _eval_item_spec(
-    val: Any,
-    item_spec: Dict[str, Any],
-    strict_override: Optional[bool] = None,
-    from_json: bool = False,
-    context: Any = None,
-) -> Any:
-    if val is None and item_spec.get('nullable'):
+def _eval_item_spec(val, spec, strict_override=None, from_json=False, context=None):
+    if val is None and spec.get('nullable'):
         return None
-    sub_pa = item_spec.get('sub_pa')
-    if sub_pa is not None:
-        return sub_pa._validate_raw_for_container(val, strict=strict_override, from_json=from_json, context=context)
-    fn = _maat_types[item_spec['type']]
+    if 'sub_pa' in spec:
+        return spec['sub_pa']._validate_raw_for_container(val, strict=strict_override, from_json=from_json, context=context)
+    fn = _maat_types[spec['type']]
     if strict_override is not None or from_json:
-        eff_strict = item_spec.get('strict', False) if strict_override is None else strict_override
-        call_spec = {**item_spec, 'strict': eff_strict, 'from_json': from_json}
-        return fn(val=val, **call_spec)
-    return fn(val=val, **item_spec)
+        eff_strict = spec.get('strict', False) if strict_override is None else strict_override
+        return fn(val=val, **{**spec, 'strict': eff_strict, 'strict_override': strict_override, 'from_json': from_json})
+    return fn(val=val, **spec)
 
 
-_EXACT_SCALAR_MATCHERS = {
-    '__pyd_int__': lambda v: isinstance(v, int) and not isinstance(v, bool),
-    '__pyd_float__': lambda v: isinstance(v, float),
-    '__pyd_bool__': lambda v: isinstance(v, bool),
-    '__pyd_str__': lambda v: isinstance(v, str),
-    '__pyd_bytes__': lambda v: isinstance(v, bytes),
-    '__pyd_uuid__': lambda v: isinstance(v, UUID),
-    '__pyd_datetime__': lambda v: isinstance(v, datetime),
-    '__pyd_date__': lambda v: type(v) is date,
-    '__pyd_time__': lambda v: isinstance(v, time),
-    '__pyd_timedelta__': lambda v: isinstance(v, timedelta),
-    '__pyd_decimal__': lambda v: isinstance(v, decimal.Decimal),
-    '__pyd_none__': lambda v: v is None,
-}
-
-
-def _is_exact_union_match(val: Any, b_spec: Dict[str, Any]) -> bool:
-    sub_pa = b_spec.get('sub_pa')
-    if sub_pa is not None:
-        return isinstance(val, sub_pa.cls)
-    matcher = _EXACT_SCALAR_MATCHERS.get(b_spec['type'])
-    return bool(matcher and matcher(val))
-
-
-def _try_union_pass(
-    val: Any,
-    branches: Tuple[Dict[str, Any], ...],
-    strict_override: Optional[bool],
-    from_json: bool,
-) -> Tuple[bool, Any, List[Dict[str, Any]]]:
-    errs: List[Dict[str, Any]] = []
+def _try_union_pass(val, branches, strict_override, from_json):
+    errs = []
     for b_spec in branches:
         try:
             return True, _eval_item_spec(val, b_spec, strict_override=strict_override, from_json=from_json), errs
@@ -447,16 +515,10 @@ def _try_union_pass(
     return False, None, errs
 
 
-def _pyd_union(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    branches: Tuple[Dict[str, Any], ...] = (),
-    **kw: Any,
-) -> Any:
+def _pyd_union(val, key=None, strict=False, from_json=False, branches=(), **kw):
     for b_spec in branches:
-        if _is_exact_union_match(val, b_spec):
+        is_ex = isinstance(val, b_spec['sub_pa'].cls) if 'sub_pa' in b_spec else bool((m := _EXACT_MATCHERS.get(b_spec['type'])) and m(val))
+        if is_ex:
             try:
                 return _eval_item_spec(val, b_spec, strict_override=True, from_json=from_json)
             except (_PydFieldError, _PydMultiError):
@@ -471,138 +533,65 @@ def _pyd_union(
     raise _PydMultiError(errs)
 
 
-def _is_valid_seq_input(val: Any, exact_tp: type, strict: bool, from_json: bool) -> bool:
-    if strict:
-        return isinstance(val, list) if from_json else isinstance(val, exact_tp)
-    return isinstance(val, _cabc.Iterable) and not isinstance(val, _NON_SEQ_ITERABLES)
+def _check_seq_and_bounds(val, exact_tp, err_tp, label, strict, from_json):
+    ok = (isinstance(val, list) if from_json else isinstance(val, exact_tp)) if strict else (isinstance(val, _cabc.Iterable) and not isinstance(val, _NON_SEQ_ITER))
+    if not ok:
+        raise _PydFieldError(err_tp, f'Input should be a valid {label}', val)
 
 
-def _check_len_bounds(
-    n: int,
-    val: Any,
-    field_label: str,
-    min_amount: Optional[int],
-    max_amount: Optional[int],
-) -> None:
-    if min_amount is not None and n < min_amount:
-        raise _PydFieldError('too_short', f'{field_label} should have at least {min_amount} items after validation, not {n}', val, {'field_type': field_label, 'min_length': min_amount, 'actual_length': n})
-    if max_amount is not None and n > max_amount:
-        raise _PydFieldError('too_long', f'{field_label} should have at most {max_amount} items after validation, not {n}', val, {'field_type': field_label, 'max_length': max_amount, 'actual_length': n})
+def _check_len_bounds(n, val, label, min_amt, max_amt):
+    if min_amt is not None and n < min_amt:
+        raise _PydFieldError('too_short', f'{label} should have at least {min_amt} items after validation, not {n}', val, {'field_type': label, 'min_length': min_amt, 'actual_length': n})
+    if max_amt is not None and n > max_amt:
+        raise _PydFieldError('too_long', f'{label} should have at most {max_amt} items after validation, not {n}', val, {'field_type': label, 'max_length': max_amt, 'actual_length': n})
 
 
-def _pyd_pos_tuple(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    strict_override: Optional[bool] = None,
-    pos_specs: Tuple[Dict[str, Any], ...] = (),
-    **kw: Any,
-) -> Tuple[Any, ...]:
-    if not _is_valid_seq_input(val, tuple, strict, from_json):
-        raise _PydFieldError('tuple_type', 'Input should be a valid tuple', val)
-    seq = list(val)
-    exp_n = len(pos_specs)
-    if len(seq) < exp_n:
-        errs = [{'type': 'missing', 'loc': (i,), 'msg': 'Field required', 'input': val} for i in range(len(seq), exp_n)]
-        raise _PydMultiError(errs)
+def _pyd_pos_tuple(val, key=None, strict=False, from_json=False, strict_override=None, pos_specs=(), **kw):
+    _check_seq_and_bounds(val, tuple, 'tuple_type', 'tuple', strict, from_json)
+    seq, exp_n = list(val), len(pos_specs)
     _check_len_bounds(len(seq), val, 'Tuple', None, exp_n)
-    out = []
-    errs = []
+    out, errs = [], []
     for idx, (elem, espec) in enumerate(zip(seq, pos_specs)):
         try:
             out.append(_eval_item_spec(elem, espec, strict_override=strict_override, from_json=from_json))
         except (_PydFieldError, _PydMultiError) as exc:
             errs.extend(_err_to_list(exc, (idx,)))
+    errs.extend({'type': 'missing', 'loc': (idx,), 'msg': 'Field required', 'input': val} for idx in range(len(seq), exp_n))
     if errs:
         raise _PydMultiError(errs)
     return tuple(out)
 
 
-_CONTAINER_META = {
-    'list': (list, 'list_type', 'list', 'List'),
-    'tuple': (tuple, 'tuple_type', 'tuple', 'Tuple'),
-    'set': (set, 'set_type', 'set', 'Set'),
-    'frozenset': (frozenset, 'frozenset_type', 'frozenset', 'FrozenSet'),
-}
-
-
-def _build_set_checked(
-    valid_pairs: List[Tuple[int, Any, Any]],
-    is_frozen: bool,
-    errs: List[Dict[str, Any]],
-) -> Any:
+def _build_set(pairs, is_frozen, errs):
     out_set = set()
-    for idx, item, raw_elem in valid_pairs:
+    for idx, item, raw_elem in pairs:
         try:
             out_set.add(item)
         except TypeError:
-            errs.append({
-                'type': 'set_item_not_hashable',
-                'loc': (idx,),
-                'msg': 'Input should be a valid set, item is not hashable',
-                'input': raw_elem,
-            })
+            errs.append({'type': 'set_item_not_hashable', 'loc': (idx,), 'msg': 'Input should be a valid set, item is not hashable', 'input': raw_elem})
     return frozenset(out_set) if is_frozen else out_set
 
 
-def _validate_seq_items(
-    val: Any,
-    item_spec: Optional[Dict[str, Any]],
-    strict_override: Optional[bool],
-    from_json: bool,
-) -> Tuple[List[Tuple[int, Any, Any]], List[Dict[str, Any]]]:
-    if item_spec is None:
-        return [(idx, elem, elem) for idx, elem in enumerate(val)], []
-    errs: List[Dict[str, Any]] = []
-    pairs: List[Tuple[int, Any, Any]] = []
-    for idx, elem in enumerate(val):
-        try:
-            pairs.append((idx, _eval_item_spec(elem, item_spec, strict_override=strict_override, from_json=from_json), elem))
-        except (_PydFieldError, _PydMultiError) as exc:
-            errs.extend(_err_to_list(exc, (idx,)))
-    return pairs, errs
-
-
-def _pyd_list_box(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    strict_override: Optional[bool] = None,
-    container_kind: str = 'list',
-    min_amount: Optional[int] = None,
-    max_amount: Optional[int] = None,
-    item_spec: Optional[Dict[str, Any]] = None,
-    **kw: Any,
-) -> Any:
+def _pyd_list_box(val, key=None, strict=False, from_json=False, strict_override=None, container_kind='list', min_amount=None, max_amount=None, item_spec=None, **kw):
     exact_tp, err_tp, label, field_label = _CONTAINER_META[container_kind]
-    if not _is_valid_seq_input(val, exact_tp, strict, from_json):
-        raise _PydFieldError(err_tp, f'Input should be a valid {label}', val)
-    valid_pairs, errs = _validate_seq_items(val, item_spec, strict_override, from_json)
-    if container_kind in ('set', 'frozenset'):
-        out_seq: Any = _build_set_checked(valid_pairs, container_kind == 'frozenset', errs)
-    elif container_kind == 'tuple':
-        out_seq = tuple(x[1] for x in valid_pairs)
-    else:
-        out_seq = [x[1] for x in valid_pairs]
+    _check_seq_and_bounds(val, exact_tp, err_tp, label, strict, from_json)
+    errs, pairs = [], []
+    for idx, elem in enumerate(val):
+        if item_spec is None:
+            pairs.append((idx, elem, elem))
+        else:
+            try:
+                pairs.append((idx, _eval_item_spec(elem, item_spec, strict_override=strict_override, from_json=from_json), elem))
+            except (_PydFieldError, _PydMultiError) as exc:
+                errs.extend(_err_to_list(exc, (idx,)))
+    out_seq = _build_set(pairs, container_kind == 'frozenset', errs) if container_kind in ('set', 'frozenset') else (tuple(x[1] for x in pairs) if container_kind == 'tuple' else [x[1] for x in pairs])
     if errs:
         raise _PydMultiError(errs)
     _check_len_bounds(len(out_seq), val, field_label, min_amount, max_amount)
     return out_seq
 
 
-def _validate_dict_entry(
-    k: Any,
-    v: Any,
-    key_spec: Optional[Dict[str, Any]],
-    val_spec: Optional[Dict[str, Any]],
-    key_strict: Optional[bool],
-    strict_override: Optional[bool],
-    from_json: bool,
-    out: Dict[Any, Any],
-    errs: List[Dict[str, Any]],
-) -> None:
+def _validate_dict_pair(k, v, key_spec, val_spec, key_strict, strict_override, from_json, out, errs):
     ck, ok_k = k, True
     if key_spec is not None:
         try:
@@ -621,299 +610,133 @@ def _validate_dict_entry(
         out[ck] = v
 
 
-def _pyd_dict_box(
-    val: Any,
-    key: Any = None,
-    strict: bool = False,
-    from_json: bool = False,
-    strict_override: Optional[bool] = None,
-    min_amount: Optional[int] = None,
-    max_amount: Optional[int] = None,
-    key_spec: Optional[Dict[str, Any]] = None,
-    val_spec: Optional[Dict[str, Any]] = None,
-    **kw: Any,
-) -> Dict[Any, Any]:
-    ok_dict = isinstance(val, dict) if strict else isinstance(val, _cabc.Mapping)
-    if not ok_dict:
+def _pyd_dict_box(val, key=None, strict=False, from_json=False, strict_override=None, min_amount=None, max_amount=None, key_spec=None, val_spec=None, **kw):
+    if not (isinstance(val, dict) if strict else isinstance(val, _cabc.Mapping)):
         raise _PydFieldError('dict_type', 'Input should be a valid dictionary', val)
     _check_len_bounds(len(val), val, 'Dict', min_amount, max_amount)
     if key_spec is None and val_spec is None:
         return dict(val)
-    key_strict = False if from_json else strict_override
-    out: Dict[Any, Any] = {}
-    errs: List[Dict[str, Any]] = []
+    out, errs = {}, []
     for k, v in val.items():
-        _validate_dict_entry(k, v, key_spec, val_spec, key_strict, strict_override, from_json, out, errs)
+        _validate_dict_pair(k, v, key_spec, val_spec, False if from_json else strict_override, strict_override, from_json, out, errs)
     if errs:
         raise _PydMultiError(errs)
     return out
 
 
 _maat_types.update({
-    '__pyd_str__': _pyd_str,
-    '__pyd_bytes__': _pyd_bytes,
-    '__pyd_int__': _pyd_int,
-    '__pyd_float__': _pyd_float,
-    '__pyd_bool__': _pyd_bool,
-    '__pyd_uuid__': _pyd_uuid,
-    '__pyd_datetime__': _pyd_datetime,
-    '__pyd_date__': _pyd_date,
-    '__pyd_time__': _pyd_time,
-    '__pyd_timedelta__': _pyd_timedelta,
-    '__pyd_decimal__': _pyd_decimal,
-    '__pyd_none__': _pyd_none,
-    '__pyd_literal__': _pyd_literal,
-    '__pyd_enum__': _pyd_enum,
-    '__pyd_any__': _pyd_any,
-    '__pyd_model__': _pyd_model_field,
-    '__pyd_union__': _pyd_union,
-    '__pyd_pos_tuple__': _pyd_pos_tuple,
-    '__pyd_list__': _pyd_list_box,
-    '__pyd_dict__': _pyd_dict_box,
+    '__pyd_str__': _pyd_str, '__pyd_bytes__': _pyd_bytes, '__pyd_int__': _pyd_int, '__pyd_float__': _pyd_float,
+    '__pyd_bool__': _pyd_bool, '__pyd_uuid__': _pyd_uuid, '__pyd_datetime__': _pyd_datetime, '__pyd_date__': _pyd_date,
+    '__pyd_time__': _pyd_time, '__pyd_timedelta__': _pyd_timedelta, '__pyd_decimal__': _pyd_decimal,
+    '__pyd_none__': _pyd_none, '__pyd_literal__': lambda val, choices=(), strict=False, **kw: _check_literal_values(val, val, choices, strict=strict),
+    '__pyd_enum__': _pyd_enum, '__pyd_any__': lambda val, **kw: val,
+    '__pyd_model__': lambda val, sub_pa=None, strict_override=None, from_json=False, from_attributes=None, context=None, **kw: sub_pa._validate_raw_for_container(val, strict=strict_override, from_json=from_json, from_attributes=from_attributes, context=context),
+    '__pyd_union__': _pyd_union, '__pyd_pos_tuple__': _pyd_pos_tuple, '__pyd_list__': _pyd_list_box, '__pyd_dict__': _pyd_dict_box,
 })
 
-_DIRECT_TYPE_MAP = {
-    str: '__pyd_str__',
-    bytes: '__pyd_bytes__',
-    int: '__pyd_int__',
-    float: '__pyd_float__',
-    bool: '__pyd_bool__',
-    UUID: '__pyd_uuid__',
-    datetime: '__pyd_datetime__',
-    date: '__pyd_date__',
-    time: '__pyd_time__',
-    timedelta: '__pyd_timedelta__',
-    decimal.Decimal: '__pyd_decimal__',
-    _NONE_TYPE: '__pyd_none__',
-    None: '__pyd_none__',
-    Any: '__pyd_any__',
-    object: '__pyd_any__',
-}
 
-_ORIGIN_LABELS = {
-    list: 'list',
-    set: 'set',
-    frozenset: 'frozenset',
-    tuple: 'tuple',
-    dict: 'dict',
-    _cabc.Sequence: 'list',
-    _cabc.Mapping: 'dict',
-}
-
-
-def _type_branch_label(tp: Any) -> str:
+def _type_branch_label(tp):
+    if tp in _SCALAR_UNION_LABELS:
+        return _SCALAR_UNION_LABELS[tp]
     origin = get_origin(tp)
+    if origin is Literal:
+        return f"literal[{','.join(repr(a) for a in get_args(tp))}]"
     if origin in _ORIGIN_LABELS:
         args = get_args(tp)
-        base = _ORIGIN_LABELS[origin]
-        inner = ','.join('...' if a is Ellipsis else _type_branch_label(a) for a in args)
-        return f'{base}[{inner}]' if args else base
+        inner = (', ' if origin is tuple else ',').join('...' if a is Ellipsis else _type_branch_label(a) for a in args)
+        return f'{_ORIGIN_LABELS[origin]}[{inner}]' if args else _ORIGIN_LABELS[origin]
     if tp in _ORIGIN_LABELS:
         return _ORIGIN_LABELS[tp]
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return f"{'int-enum' if issubclass(tp, int) else 'enum'}[{tp.__name__}]"
     return getattr(tp, '__name__', str(tp))
 
 
-def _resolve_pyd_ref(tp: Any, module_name: str, frames_box: List[Any], extra_ns: Optional[Dict[str, Any]] = None) -> Any:
-    return extra_ns[tp] if (isinstance(tp, str) and extra_ns and tp in extra_ns) else _resolve_ref(tp, module_name, frames_box)
+def _resolve_pyd_ref(tp, mod_name, frames_box, extra_ns=None):
+    return extra_ns[tp] if (isinstance(tp, str) and extra_ns and tp in extra_ns) else _resolve_ref(tp, mod_name, frames_box)
 
 
-def _unwrap_pyd_annotated(
-    tp: Any,
-    module_name: str,
-    frames_box: List[Any],
-    extra_ns: Optional[Dict[str, Any]] = None,
-) -> Tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]]]:
-    tp = _resolve_pyd_ref(tp, module_name, frames_box, extra_ns)
-    c_metas: List[Dict[str, Any]] = []
-    p_metas: List[Dict[str, Any]] = []
+def _unwrap_pyd_annotated(tp, mod_name, frames_box, extra_ns=None):
+    tp, c_metas, p_metas = _resolve_pyd_ref(tp, mod_name, frames_box, extra_ns), [], []
     while getattr(tp, '__metadata__', None) is not None and getattr(tp, '__origin__', None) is not None:
         for meta in tp.__metadata__:
             if isinstance(meta, dict):
                 c_metas.append(dict(meta))
             elif isinstance(meta, dataclasses.Field) and meta.metadata:
-                pc = meta.metadata.get('pyd_constraints')
-                pm = meta.metadata.get('pydantic')
-                if isinstance(pc, dict) and pc:
-                    c_metas.append(dict(pc))
-                if isinstance(pm, dict) and pm:
-                    p_metas.append(dict(pm))
+                c_metas.extend([dict(meta.metadata['pyd_constraints'])] if meta.metadata.get('pyd_constraints') else [])
+                p_metas.extend([dict(meta.metadata['pydantic'])] if meta.metadata.get('pydantic') else [])
         args = get_args(tp)
-        tp = _resolve_pyd_ref(args[0] if args else tp.__origin__, module_name, frames_box, extra_ns)
+        tp = _resolve_pyd_ref(args[0] if args else tp.__origin__, mod_name, frames_box, extra_ns)
     return tp, c_metas, p_metas
 
 
-def _apply_constraint_meta(spec: Dict[str, Any], meta: Dict[str, Any]) -> None:
+def _apply_constraint_meta(spec, meta):
     tp = spec.get('type')
     for k, v in meta.items():
         if k in ('min_length', 'max_length') and tp in ('__pyd_list__', '__pyd_dict__'):
             spec['min_amount' if k == 'min_length' else 'max_amount'] = v
-        elif k == 'pattern':
-            spec['regex'] = v
-        elif k == 'ge':
-            spec['min_amount'] = v
-        elif k == 'le':
-            spec['max_amount'] = v
         else:
-            spec[k] = v
+            spec[{'pattern': 'regex', 'ge': 'min_amount', 'le': 'max_amount'}.get(k, k)] = v
 
 
-def _compile_pyd_type(
-    tp: Any,
-    module_name: str,
-    frames_box: List[Any],
-    cfg: Dict[str, Any],
-    adapter_factory: Any,
-    extra_ns: Optional[Dict[str, Any]] = None,
-) -> Tuple[Dict[str, Any], Optional[Any], Dict[str, Any]]:
-    tp, c_metas, p_metas = _unwrap_pyd_annotated(tp, module_name, frames_box, extra_ns)
-    spec, sub_pa = _compile_pyd_core(tp, module_name, frames_box, cfg, adapter_factory, extra_ns)
+def _compile_pyd_type(tp, mod_name, frames_box, cfg, adapter_factory, extra_ns=None):
+    tp, c_metas, p_metas = _unwrap_pyd_annotated(tp, mod_name, frames_box, extra_ns)
+    spec, sub_pa = _compile_pyd_core(tp, mod_name, frames_box, cfg, adapter_factory, extra_ns)
     for meta in c_metas:
         _apply_constraint_meta(spec, meta)
-    merged_p: Dict[str, Any] = {}
-    for pm in p_metas:
-        merged_p.update(pm)
-    return spec, sub_pa, merged_p
+    return spec, sub_pa, {k: v for pm in p_metas for k, v in pm.items()}
 
 
-def _compile_pyd_union(
-    raw_args: Tuple[Any, ...],
-    module_name: str,
-    frames_box: List[Any],
-    cfg: Dict[str, Any],
-    adapter_factory: Any,
-    extra_ns: Optional[Dict[str, Any]],
-) -> Tuple[Dict[str, Any], Optional[Any]]:
+def _compile_sub_item(arg, mod_name, frames_box, cfg, adapter_factory, extra_ns):
+    espec, epa, _ = _compile_pyd_type(arg, mod_name, frames_box, cfg, adapter_factory, extra_ns)
+    if epa is not None:
+        espec['sub_pa'] = epa
+    return espec
+
+
+def _compile_pyd_union(raw_args, mod_name, frames_box, cfg, adapter_factory, extra_ns):
     non_none = [a for a in raw_args if a is not _NONE_TYPE]
     has_none = len(non_none) < len(raw_args)
     if len(non_none) == 1:
-        spec, sub_pa, _ = _compile_pyd_type(non_none[0], module_name, frames_box, cfg, adapter_factory, extra_ns)
-        if has_none:
-            spec['nullable'] = True
-        return spec, sub_pa
+        spec, sub_pa, _ = _compile_pyd_type(non_none[0], mod_name, frames_box, cfg, adapter_factory, extra_ns)
+        return ({**spec, 'nullable': True} if has_none else spec), sub_pa
     branches = []
     for arg in non_none:
-        resolved_arg, _, _ = _unwrap_pyd_annotated(arg, module_name, frames_box, extra_ns)
-        bspec, bpa, _ = _compile_pyd_type(arg, module_name, frames_box, cfg, adapter_factory, extra_ns)
-        if bpa is not None:
-            bspec['sub_pa'] = bpa
+        resolved_arg, _, _ = _unwrap_pyd_annotated(arg, mod_name, frames_box, extra_ns)
+        bspec = _compile_sub_item(arg, mod_name, frames_box, cfg, adapter_factory, extra_ns)
         bspec['union_label'] = _type_branch_label(resolved_arg)
         branches.append(bspec)
-    out_spec: Dict[str, Any] = {'type': '__pyd_union__', 'strict': bool(cfg['strict']), 'branches': tuple(branches)}
-    if has_none:
-        out_spec['nullable'] = True
-    return out_spec, None
+    return {'type': '__pyd_union__', 'strict': bool(cfg['strict']), 'branches': tuple(branches), **({'nullable': True} if has_none else {})}, None
 
 
-def _compile_pyd_tuple(
-    is_bare_tuple: bool,
-    args: Tuple[Any, ...],
-    module_name: str,
-    frames_box: List[Any],
-    cfg: Dict[str, Any],
-    adapter_factory: Any,
-    extra_ns: Optional[Dict[str, Any]],
-) -> Tuple[Dict[str, Any], Optional[Any]]:
+def _compile_pyd_container(origin, is_bare, args, mod_name, frames_box, cfg, adapter_factory, extra_ns):
     strict_def = bool(cfg['strict'])
-    if is_bare_tuple or (len(args) == 2 and args[1] is Ellipsis):
-        spec: Dict[str, Any] = {'type': '__pyd_list__', 'strict': strict_def, 'container_kind': 'tuple'}
+    if origin is tuple and not (is_bare or (len(args) == 2 and args[1] is Ellipsis)):
+        pos_args = () if args == ((),) else args
+        return {'type': '__pyd_pos_tuple__', 'strict': strict_def, 'pos_specs': tuple(_compile_sub_item(a, mod_name, frames_box, cfg, adapter_factory, extra_ns) for a in pos_args)}, None
+    if origin is tuple or origin in _SEQ_ORIGINS:
+        kind = 'tuple' if origin is tuple else ('frozenset' if origin is frozenset else ('set' if origin is set else 'list'))
+        spec = {'type': '__pyd_list__', 'strict': strict_def, 'container_kind': kind}
         if args and args[0] is not Any and not isinstance(args[0], TypeVar):
-            espec, epa, _ = _compile_pyd_type(args[0], module_name, frames_box, cfg, adapter_factory, extra_ns)
-            if epa is not None:
-                espec['sub_pa'] = epa
-            spec['item_spec'] = espec
-        return spec, None
-    pos_args = () if args == ((),) else args
-    pos_specs = []
-    for a in pos_args:
-        ps, ppa, _ = _compile_pyd_type(a, module_name, frames_box, cfg, adapter_factory, extra_ns)
-        if ppa is not None:
-            ps['sub_pa'] = ppa
-        pos_specs.append(ps)
-    return {'type': '__pyd_pos_tuple__', 'strict': strict_def, 'pos_specs': tuple(pos_specs)}, None
-
-
-def _compile_pyd_container(
-    origin: Any,
-    is_bare: bool,
-    args: Tuple[Any, ...],
-    module_name: str,
-    frames_box: List[Any],
-    cfg: Dict[str, Any],
-    adapter_factory: Any,
-    extra_ns: Optional[Dict[str, Any]],
-) -> Tuple[Dict[str, Any], Optional[Any]]:
-    if origin is tuple:
-        return _compile_pyd_tuple(is_bare, args, module_name, frames_box, cfg, adapter_factory, extra_ns)
-    strict_def = bool(cfg['strict'])
-    if origin in _SEQ_ORIGINS:
-        kind = 'frozenset' if origin is frozenset else ('set' if origin is set else 'list')
-        spec: Dict[str, Any] = {'type': '__pyd_list__', 'strict': strict_def, 'container_kind': kind}
-        if args and args[0] is not Any and not isinstance(args[0], TypeVar):
-            elem_spec, elem_pa, _ = _compile_pyd_type(args[0], module_name, frames_box, cfg, adapter_factory, extra_ns)
-            if elem_pa is not None:
-                elem_spec['sub_pa'] = elem_pa
-            spec['item_spec'] = elem_spec
+            spec['item_spec'] = _compile_sub_item(args[0], mod_name, frames_box, cfg, adapter_factory, extra_ns)
         return spec, None
     spec = {'type': '__pyd_dict__', 'strict': strict_def}
     if len(args) == 2:
         if args[0] is not Any and not isinstance(args[0], TypeVar):
-            k_spec, _, _ = _compile_pyd_type(args[0], module_name, frames_box, cfg, adapter_factory, extra_ns)
-            spec['key_spec'] = k_spec
+            spec['key_spec'], _, _ = _compile_pyd_type(args[0], mod_name, frames_box, cfg, adapter_factory, extra_ns)
         if args[1] is not Any and not isinstance(args[1], TypeVar):
-            v_spec, v_pa, _ = _compile_pyd_type(args[1], module_name, frames_box, cfg, adapter_factory, extra_ns)
-            if v_pa is not None:
-                v_spec['sub_pa'] = v_pa
-            spec['val_spec'] = v_spec
+            spec['val_spec'] = _compile_sub_item(args[1], mod_name, frames_box, cfg, adapter_factory, extra_ns)
     return spec, None
 
 
-def _compile_pyd_special(
-    tp: Any,
-    origin: Any,
-    module_name: str,
-    frames_box: List[Any],
-    cfg: Dict[str, Any],
-    adapter_factory: Any,
-    extra_ns: Optional[Dict[str, Any]],
-) -> Optional[Tuple[Dict[str, Any], Optional[Any]]]:
-    if origin is Literal:
-        return {'type': '__pyd_literal__', 'choices': tuple(get_args(tp)), 'strict': bool(cfg['strict'])}, None
-    if origin in _UNION_ORIGINS:
-        return _compile_pyd_union(get_args(tp), module_name, frames_box, cfg, adapter_factory, extra_ns)
-    if origin in (*_SEQ_ORIGINS, *_MAP_ORIGINS, tuple):
-        return _compile_pyd_container(origin, False, get_args(tp), module_name, frames_box, cfg, adapter_factory, extra_ns)
-    if tp in (*_SEQ_ORIGINS, *_MAP_ORIGINS, tuple):
-        return _compile_pyd_container(tp, True, (), module_name, frames_box, cfg, adapter_factory, extra_ns)
-    return None
-
-
-def _make_direct_scalar_spec(tp: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    spec: Dict[str, Any] = {'type': _DIRECT_TYPE_MAP[tp], 'strict': bool(cfg['strict'])}
-    if tp is str:
-        if cfg.get('str_strip_whitespace'):
-            spec['strip_ws'] = True
-        if cfg.get('coerce_numbers_to_str'):
-            spec['coerce_numbers_to_str'] = True
-    return spec
-
-
-def _compile_pyd_core(
-    tp: Any,
-    module_name: str,
-    frames_box: List[Any],
-    cfg: Dict[str, Any],
-    adapter_factory: Any,
-    extra_ns: Optional[Dict[str, Any]] = None,
-) -> Tuple[Dict[str, Any], Optional[Any]]:
-    if isinstance(tp, TypeVar):
-        raise TypeError(f'Unparameterized TypeVar annotation: {tp!r}')
-    if isinstance(tp, str) and tp in _maat_types:
-        return {'type': tp}, None
-    special = _compile_pyd_special(tp, get_origin(tp), module_name, frames_box, cfg, adapter_factory, extra_ns)
-    if special is not None:
-        return special
+def _compile_direct_or_cls(tp, cfg, adapter_factory):
     if tp in _DIRECT_TYPE_MAP:
-        return _make_direct_scalar_spec(tp, cfg), None
+        spec = {'type': _DIRECT_TYPE_MAP[tp], 'strict': bool(cfg['strict'])}
+        if tp is str and cfg.get('str_strip_whitespace'):
+            spec['strip_ws'] = True
+        if tp is str and cfg.get('coerce_numbers_to_str'):
+            spec['coerce_numbers_to_str'] = True
+        return spec, None
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         return {'type': '__pyd_enum__', 'enum_cls': tp, 'strict': bool(cfg['strict'])}, None
     if isinstance(tp, type) and tp.__name__ in _maat_types:
@@ -924,13 +747,100 @@ def _compile_pyd_core(
     raise TypeError(f'Unsupported field annotation: {tp!r}')
 
 
-__all__ = [
-    '_DIRECT_TYPE_MAP',
-    '_PydFieldError',
-    '_PydMultiError',
-    '_apply_constraint_meta',
-    '_compile_pyd_type',
-    '_err_to_list',
-    '_eval_item_spec',
-    '_spec_to_json_schema',
-]
+def _compile_pyd_core(tp, mod_name, frames_box, cfg, adapter_factory, extra_ns=None):
+    if isinstance(tp, TypeVar):
+        raise TypeError(f'Unparameterized TypeVar annotation: {tp!r}')
+    if isinstance(tp, str) and tp in _maat_types:
+        return {'type': tp}, None
+    origin = get_origin(tp)
+    if origin is Literal:
+        return {'type': '__pyd_literal__', 'choices': tuple(get_args(tp)), 'strict': bool(cfg['strict'])}, None
+    if origin in _UNION_ORIGINS:
+        return _compile_pyd_union(get_args(tp), mod_name, frames_box, cfg, adapter_factory, extra_ns)
+    if origin in (*_SEQ_ORIGINS, *_MAP_ORIGINS, tuple) or tp in (*_SEQ_ORIGINS, *_MAP_ORIGINS, tuple):
+        is_bare = origin is None
+        return _compile_pyd_container(tp if is_bare else origin, is_bare, () if is_bare else get_args(tp), mod_name, frames_box, cfg, adapter_factory, extra_ns)
+    return _compile_direct_or_cls(tp, cfg, adapter_factory)
+
+
+def _literal_json_schema(choices, use_const=True):
+    raw_vals = [c.value if isinstance(c, enum.Enum) else c for c in choices]
+    out = {'const': raw_vals[0]} if (use_const and len(raw_vals) == 1) else {'enum': raw_vals}
+    seen = {type(v) for v in raw_vals}
+    for exp_set, jtype in (({str}, 'string'), ({int}, 'integer'), ({bool}, 'boolean')):
+        if seen == exp_set:
+            return {**out, 'type': jtype}
+    return {**out, 'type': 'number'} if (seen <= {int, float} and bool not in seen) else out
+
+
+def _apply_schema_bounds(spec, prop):
+    tp = spec['type']
+    for mk, jk in (('min_length', 'minLength'), ('max_length', 'maxLength'), ('regex', 'pattern')):
+        if mk in spec:
+            prop[jk] = spec[mk]
+    if 'choices' in spec and tp != '__pyd_literal__':
+        prop['enum'] = list(spec['choices'])
+    if tp in ('__pyd_int__', '__pyd_float__', '__pyd_decimal__'):
+        for mk, jk in (('min_amount', 'minimum'), ('max_amount', 'maximum'), ('gt', 'exclusiveMinimum'), ('lt', 'exclusiveMaximum'), ('multiple_of', 'multipleOf')):
+            if mk in spec:
+                prop[jk] = spec[mk]
+    elif tp in ('__pyd_list__', '__pyd_dict__'):
+        for mk, jk in (('min_amount', 'minProperties' if tp == '__pyd_dict__' else 'minItems'), ('max_amount', 'maxProperties' if tp == '__pyd_dict__' else 'maxItems')):
+            if mk in spec:
+                prop[jk] = spec[mk]
+
+
+def _container_json_prop(tp, spec, by_alias, strict_tool, defs, visiting, norm_def):
+    if tp == '__pyd_union__':
+        return {'anyOf': [_spec_to_json_schema(b, b.get('sub_pa'), None, by_alias, strict_tool, defs, visiting, norm_def) for b in spec['branches']]}
+    if tp == '__pyd_pos_tuple__':
+        items = [_spec_to_json_schema(ps, ps.get('sub_pa'), None, by_alias, strict_tool, defs, visiting, norm_def) for ps in spec['pos_specs']]
+        return {'type': 'array', 'prefixItems': items, 'minItems': len(items), 'maxItems': len(items)}
+    if tp == '__pyd_list__':
+        prop = {'type': 'array', **({'uniqueItems': True} if spec.get('container_kind') in ('set', 'frozenset') else {})}
+        if 'item_spec' in spec:
+            prop['items'] = _spec_to_json_schema(spec['item_spec'], spec['item_spec'].get('sub_pa'), None, by_alias, strict_tool, defs, visiting, norm_def)
+        return prop
+    if tp == '__pyd_dict__':
+        return {'type': 'object', **({'additionalProperties': _spec_to_json_schema(spec['val_spec'], spec['val_spec'].get('sub_pa'), None, by_alias, strict_tool, defs, visiting, norm_def)} if 'val_spec' in spec else {})}
+    return dict(_SCALAR_JSON_TYPES.get(tp, {'type': 'string'}))
+
+
+def _base_json_prop(spec, sub_pa, by_alias, strict_tool, defs, visiting, norm_def):
+    eff_sub = sub_pa or spec.get('sub_pa')
+    if eff_sub is not None:
+        name = eff_sub.cls.__name__
+        if name not in defs and name not in visiting:
+            visiting.add(name)
+            defs[name] = eff_sub._build_object_json_schema(by_alias, strict_tool, defs, visiting, norm_def)
+            visiting.discard(name)
+        return {'$ref': f'#/$defs/{name}'}
+    tp = spec['type']
+    if tp == '__pyd_literal__':
+        return _literal_json_schema(tuple(spec['choices']), use_const=True)
+    if tp == '__pyd_enum__':
+        ecls = spec['enum_cls']
+        if ecls.__name__ not in defs:
+            defs[ecls.__name__] = {**_literal_json_schema(tuple(m.value for m in ecls), use_const=False), 'title': ecls.__name__}
+        return {'$ref': f'#/$defs/{ecls.__name__}'}
+    return _container_json_prop(tp, spec, by_alias, strict_tool, defs, visiting, norm_def)
+
+
+def _spec_to_json_schema(spec, sub_pa=None, extra_meta=None, by_alias=True, strict_tool=False, defs=None, visiting=None, norm_def=lambda x: x, prop_name=None):
+    local_defs, local_vis = (defs if defs is not None else {}), (visiting if visiting is not None else set())
+    prop = _base_json_prop(spec, sub_pa, by_alias, strict_tool, local_defs, local_vis, norm_def)
+    _apply_schema_bounds(spec, prop)
+    if spec.get('nullable'):
+        prop['anyOf'].append({'type': 'null'}) if 'anyOf' in prop else None
+        prop = prop if 'anyOf' in prop else {'anyOf': [prop, {'type': 'null'}]}
+    if 'default' in spec:
+        dv = spec['default']
+        prop['default'] = norm_def(dv.factory() if isinstance(dv, _FactorySentinel) else dv)
+    for mk in ('title', 'description', 'examples'):
+        if extra_meta and mk in extra_meta:
+            prop[mk] = extra_meta[mk]
+    if prop_name is not None and 'title' not in prop and '$ref' not in prop:
+        prop['title'] = prop_name.replace('_', ' ').title()
+    if defs is None and local_defs:
+        prop['$defs'] = local_defs
+    return prop
