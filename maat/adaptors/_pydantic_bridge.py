@@ -15,11 +15,12 @@ from uuid import UUID
 import weakref
 
 from ..exceptions import Invalid
-from ..maat import scale as _scale, validate as _validate
+from ..maat import _scale, _validate
 from . import _pydantic_types as _pt
 from ._pydantic_types import (
-    _PydFieldError, _PydMultiError, _apply_constraint_meta, _compile_pyd_type,
-    _err_to_list, _eval_item_spec, _resolve_pyd_ref, _spec_to_json_schema,
+    _PydFieldError, _PydMultiError, _apply_constraint_meta, _attach_sub_fast_eval,
+    _compile_pyd_type, _err_to_list, _eval_item_spec, _make_fast_eval,
+    _resolve_pyd_ref, _spec_to_json_schema,
 )
 from .classes import (
     _CONSTRAINTS_CACHE, _IGNORED_CLASS_ATTRS, _TRANSFORM_KEYS, _FactorySentinel,
@@ -456,6 +457,7 @@ def compile_class_into_pa(pa, cls, raw_fields, cfg, frames_box, extra_ns, adapte
             a2f[alias], f2a[fname] = fname, alias
         finfos[fname] = FieldInfo(annotation=ann, default=raw_def, default_factory=raw_fac, optional=bool(spec.get('optional')), alias=alias, frozen=bool(pmeta.get('frozen')), description=pmeta.get('description'), title=pmeta.get('title'), examples=pmeta.get('examples'), constraints=c_over)
     pa._counter_dict, pa._allowed_keys, pa._frozen_fields, pa._sub_models = cdict, frozenset(cdict), frozenset(frozen_f), sub_models
+    pa._fast_fields = tuple((fn, sp, _make_fast_eval(sp), ('default' in sp or bool(sp.get('optional')))) for fn, sp in cdict.items())
     pa._mutable_defaults, pa._has_mutable_defaults, pa._has_transforms = tuple(mut_defaults), bool(mut_defaults), has_tr
     pa._model_fields, pa._field_metas, pa._alias_to_field, pa._field_to_alias, pa._has_aliases = finfos, fmetas, a2f, f2a, bool(a2f)
     pa._model_before, pa._model_wrap, pa._field_validators, pa._model_after = collect_validators(cls, bm_cls, tuple(cdict))
@@ -463,16 +465,18 @@ def compile_class_into_pa(pa, cls, raw_fields, cfg, frames_box, extra_ns, adapte
 
 def new_pa_instance(adapter_cls, tp):
     pa_base, bm_cls = _RUNTIME['pa'], _RUNTIME['bm']
+    if adapter_cls is pa_base and isinstance(tp, type):
+        cached_pa = tp.__dict__.get('__maat_pa__')
+        if cached_pa is not None:
+            return cached_pa
     is_cls = isinstance(tp, type) and _is_valid_schema_type(tp) and tp not in _pt._DIRECT_TYPE_MAP and not issubclass(tp, enum.Enum)
-    if adapter_cls is pa_base and is_cls and tp in _PYDANTIC_CACHE:
-        return _PYDANTIC_CACHE[tp]
     if not is_cls:
         inst = object.__new__(adapter_cls)
         inst._title = getattr(tp, '__name__', str(tp))
         spec, sub_pa, _ = _compile_pyd_type(tp, getattr(tp, '__module__', '__main__'), [], {'strict': False, 'str_strip_whitespace': False, 'coerce_numbers_to_str': False}, pa_base)
         if sub_pa is not None:
             spec['sub_pa'] = sub_pa
-        inst._standalone = (spec, sub_pa)
+        inst._standalone = (_attach_sub_fast_eval(spec), sub_pa)
         return inst
     with _COMPILE_LOCK:
         if adapter_cls is pa_base and (tp in _PYDANTIC_CACHE or tp in _IN_PROGRESS):
@@ -487,6 +491,7 @@ def new_pa_instance(adapter_cls, tp):
             _IN_PROGRESS.pop(tp, None) if adapter_cls is pa_base else None
         if adapter_cls is pa_base:
             _PYDANTIC_CACHE[tp] = inst
+            setattr(tp, '__maat_pa__', inst)
         return inst
 
 
@@ -495,13 +500,16 @@ def init_pa_cls(pa, cls, pa_base, bm_cls):
     if not has_d and not any('__dataclass_params__' in b.__dict__ for b in cls.__mro__):
         raise TypeError(f'{cls.__name__} defines __slots__ without __dict__')
     cfg, frames = read_model_config(cls, bm_cls), []
-    pa._cls_ref, pa._is_slotted, pa._config = weakref.ref(cls), not has_d, cfg
+    pa._cls_ref, pa._cls_name, pa._is_slotted, pa._config = weakref.ref(cls), cls.__name__, not has_d, cfg
     pa._extra_mode, pa._frozen, pa._populate_by_name = cfg['extra'], bool(cfg['frozen']), bool(cfg['populate_by_name'])
     pa._from_attributes, pa._loc_by_alias, pa._validate_assignment = bool(cfg['from_attributes']), bool(cfg['loc_by_alias']), bool(cfg['validate_assignment'])
-    pa._counter_dict, pa._sub_models, pa._has_transforms = {}, {}, False
+    pa._counter_dict, pa._sub_models, pa._has_transforms, pa._fast_dict_ok = {}, {}, False, False
     raw_fields, plan, extra_ns = gather_mro_fields(cls, bm_cls, frames)
     compile_class_into_pa(pa, cls, raw_fields, cfg, frames, extra_ns, pa_base, bm_cls)
     pa._runner = _scale if pa._has_transforms else _validate
+    pa._fast_dict_ok = not (pa._is_slotted or pa._has_aliases or pa._model_before or pa._model_wrap or pa._field_validators or pa._model_after)
+    pa._fast_no_allow = pa._fast_dict_ok and pa._extra_mode != 'allow'
+    pa._fast_fn = fast_validate_dict
     setattr(cls, '__maat_pyd_fields__', dict(raw_fields)) if '__maat_pyd_fields__' not in cls.__dict__ else None
     for base, to_strip, declared in plan:
         _commit_base(base, to_strip, declared)
@@ -517,19 +525,25 @@ def _call_fval(fn, needs_info, cls, val, info, ve_cls):
         raise _PydFieldError('value_error' if is_ve else 'assertion_error', f"{'Value error' if is_ve else 'Assertion failed'}, {exc}", val, {'error': exc}) from exc
 
 
+def _eval_plain_field(spec, v, strict_ov, from_json, context):
+    if v is None and spec.get('nullable'):
+        return None
+    try:
+        return _eval_item_spec(v, spec, strict_override=strict_ov, from_json=from_json, context=context)
+    except Invalid as exc:
+        if isinstance(exc, (_PydFieldError, _PydMultiError)):
+            raise
+        raise _PydFieldError('value_error', str(exc), v) from exc
+
+
 def _run_core_step(cls, spec, v, info, strict_ov, from_json, before_h, plain_h, after_h, ve_cls):
     for fn, ni in before_h:
         v = _call_fval(fn, ni, cls, v, info, ve_cls)
     if plain_h:
         for fn, ni in plain_h:
             v = _call_fval(fn, ni, cls, v, info, ve_cls)
-    elif not (v is None and spec.get('nullable')):
-        try:
-            v = _eval_item_spec(v, spec, strict_override=strict_ov, from_json=from_json, context=info.context)
-        except Invalid as exc:
-            if isinstance(exc, (_PydFieldError, _PydMultiError)):
-                raise
-            raise _PydFieldError('value_error', str(exc), v) from exc
+    else:
+        v = _eval_plain_field(spec, v, strict_ov, from_json, info.context)
     for fn, ni in after_h:
         v = _call_fval(fn, ni, cls, v, info, ve_cls)
     return v
@@ -537,6 +551,8 @@ def _run_core_step(cls, spec, v, info, strict_ov, from_json, before_h, plain_h, 
 
 def eval_field_pipeline(pa, fname, spec, raw_val, info, strict_ov, from_json, ve_cls):
     cls, hooks = pa.cls, pa._field_validators.get(fname, ())
+    if not hooks:
+        return _eval_plain_field(spec, raw_val, strict_ov, from_json, info.context)
     bh, ph, ah = [(f, i) for m, f, i in hooks if m == 'before'], [(f, i) for m, f, i in hooks if m == 'plain'], [(f, i) for m, f, i in hooks if m == 'after']
     runner = lambda v: _run_core_step(cls, spec, v, info, strict_ov, from_json, bh, ph, ah, ve_cls)  # noqa: E731
     for wf, wi in reversed([(f, i) for m, f, i in hooks if m == 'wrap']):
@@ -548,32 +564,37 @@ def eval_field_pipeline(pa, fname, spec, raw_val, info, strict_ov, from_json, ve
                     return inner(hv)
                 except (_PydFieldError, _PydMultiError) as exc:
                     errs = _err_to_list(exc, (fname,))
-                    raise ve_cls(format_validation_message(cls.__name__, errs), errors=errs, title=cls.__name__) from exc
+                    raise ve_cls(None, errors=errs, title=cls.__name__) from exc
             return lambda wv: _call_fval(lambda c, x, i=None: (w_fn(c, x, _handler, info) if w_i else w_fn(c, x, _handler)), False, cls, wv, info, ve_cls)
 
         runner = _make_wrap(wf, wi, prev)
     return runner(raw_val)
 
 
-def validate_fields_slow(pa, raw_cur, mapped, strict_ov, from_json, context, vinfo_cls, ve_cls, bm_cls):
-    validated, errors = {}, []
+def _collect_forbid_extras(pa, raw_cur, errors):
+    for k in raw_cur:
+        if k not in pa._alias_to_field and not (k in pa._allowed_keys and (pa._field_to_alias.get(k) is None or (pa._populate_by_name and pa._field_to_alias[k] not in raw_cur))):
+            errors.append({'type': 'extra_forbidden', 'loc': (k,), 'msg': 'Extra inputs are not permitted', 'input': raw_cur[k]})
+
+
+def validate_fields_slow(pa, raw_cur, mapped, strict_ov, from_json, context, vinfo_cls, ve_cls, bm_cls, collect_only=False):
+    validated, errors, fvals = {}, [], pa._field_validators
     for fname, spec in pa._counter_dict.items():
         alias = pa._field_to_alias.get(fname)
         loc_k = alias if (pa._loc_by_alias and alias and (alias in raw_cur or fname not in raw_cur or not pa._populate_by_name)) else fname
         if fname not in mapped:
             if 'default' in spec:
-                validated[fname] = clone_default(spec['default'], bm_cls, materialize=True)
+                if not collect_only or fvals:
+                    validated[fname] = clone_default(spec['default'], bm_cls, materialize=True)
             elif not spec.get('optional'):
                 errors.append({'type': 'missing', 'loc': (loc_k,), 'msg': 'Field required', 'input': raw_cur})
             continue
         try:
-            validated[fname] = eval_field_pipeline(pa, fname, spec, mapped[fname], vinfo_cls(field_name=fname, context=context, data=dict(validated)), strict_ov, from_json, ve_cls)
+            validated[fname] = eval_field_pipeline(pa, fname, spec, mapped[fname], vinfo_cls(field_name=fname, context=context, data=dict(validated)), strict_ov, from_json, ve_cls) if fname in fvals else _eval_plain_field(spec, mapped[fname], strict_ov, from_json, context)
         except (_PydFieldError, _PydMultiError) as exc:
             errors.extend(_err_to_list(exc, (loc_k,)))
     if pa._extra_mode == 'forbid':
-        for k in raw_cur:
-            if k not in pa._alias_to_field and not (k in pa._allowed_keys and (pa._field_to_alias.get(k) is None or (pa._populate_by_name and pa._field_to_alias[k] not in raw_cur))):
-                errors.append({'type': 'extra_forbidden', 'loc': (k,), 'msg': 'Extra inputs are not permitted', 'input': raw_cur[k]})
+        _collect_forbid_extras(pa, raw_cur, errors)
     return validated, errors
 
 
@@ -641,7 +662,7 @@ def _prepare_pa_dict(pa, data, from_attrs, context):
 
 def _hydrate_pa_instance(pa, validated, target, extras, preset, sset, context):
     vinfo_cls = _RUNTIME['vinfo']
-    inst = _bind_instance_data(pa.cls, pa._is_slotted, validated) if target is None else target
+    inst = _bind_instance_data(pa._cls_ref(), pa._is_slotted, validated) if target is None else target
     if target is not None:
         if not pa._is_slotted:
             object.__setattr__(inst, '__dict__', validated)
@@ -650,45 +671,86 @@ def _hydrate_pa_instance(pa, validated, target, extras, preset, sset, context):
                 object.__setattr__(inst, k, v)
     if pa._extra_mode == 'allow' and not pa._is_slotted:
         get_or_init_extra_dict(inst, extras)
-    record_fields_set(inst, preset if preset is not None else frozenset((*sset, *(() if pa._is_slotted else extras))))
+    if preset is not None or extras or len(sset) != len(validated):
+        record_fields_set(inst, preset if preset is not None else frozenset((*sset, *(() if pa._is_slotted else extras))))
     for ma_fn, ni in pa._model_after:
         res = ma_fn(inst, vinfo_cls(context=context)) if ni else ma_fn(inst)
         inst = res if res is not None else inst
     return inst
 
 
+def _materialize_mut_defaults(pa, validated, bm_cls):
+    for fn, _ in pa._mutable_defaults:
+        v = validated.get(fn)
+        if isinstance(v, _FactorySentinel) or v is pa._counter_dict[fn].get('default'):
+            validated[fn] = clone_default(v, bm_cls, materialize=True)
+
+
+def _collect_fast_dict_errors(pa, data, mapped):
+    errors = []
+    for fname, spec, fe, is_opt in pa._fast_fields:
+        if fname not in mapped:
+            if not is_opt:
+                errors.append({'type': 'missing', 'loc': (fname,), 'msg': 'Field required', 'input': data})
+            continue
+        v = mapped[fname]
+        try:
+            fe(v) if fe is not None else _eval_plain_field(spec, v, None, False, None)
+        except (_PydFieldError, _PydMultiError) as exc:
+            errors.extend(_err_to_list(exc, (fname,)))
+    if pa._extra_mode == 'forbid':
+        _collect_forbid_extras(pa, data, errors)
+    return errors
+
+
+def fast_validate_dict(pa, data):
+    mapped, retried = data, False
+    while True:
+        try:
+            validated = pa._runner(mapped, pa._counter_dict)
+            break
+        except Invalid as exc:
+            if not retried and not isinstance(exc, (_PydFieldError, _PydMultiError)) and pa._extra_mode == 'ignore' and not pa._allowed_keys.issuperset(data):
+                mapped, retried = {k: v for k, v in data.items() if k in pa._allowed_keys}, True
+                continue
+            raise _PydMultiError(_collect_fast_dict_errors(pa, data, mapped)) from None
+    if pa._has_mutable_defaults:
+        _materialize_mut_defaults(pa, validated, _RUNTIME['bm'])
+    inst = object.__new__(pa._cls_ref())
+    object.__setattr__(inst, '__dict__', validated)
+    if len(mapped) != len(validated):
+        record_fields_set(inst, frozenset(mapped))
+    return inst
+
+
 def _run_pa_core(pa, data, target, strict, from_attrs, from_json, context):
     vinfo_cls, ve_cls, bm_cls = _RUNTIME['vinfo'], _RUNTIME['ve'], _RUNTIME['bm']
-    cname, raw_dict = pa.cls.__name__, {}
+    cname, raw_dict, mapped = pa._cls_name, {}, None
     try:
         raw_dict, preset = _prepare_pa_dict(pa, data, from_attrs, context)
         mapped, extras, sset = _remap_pa_input(pa, raw_dict)
-        preserved = {fn: mapped[fn] for fn, sp in pa._sub_models.items() if fn in mapped and isinstance(mapped[fn], sp.cls) and type(mapped[fn]) is not sp.cls}
         if pa._field_validators or context is not None or strict is not None or from_json:
             validated, errs = validate_fields_slow(pa, raw_dict, mapped, strict, from_json, context, vinfo_cls, ve_cls, bm_cls)
             if errs:
-                raise ve_cls(format_validation_message(cname, errs), errors=errs, title=cname)
+                raise ve_cls(None, errors=errs, title=cname)
         else:
             validated = pa._runner(mapped, pa._counter_dict)
-            for fn, _ in pa._mutable_defaults:
-                v = validated.get(fn)
-                if isinstance(v, _FactorySentinel) or v is pa._counter_dict[fn].get('default'):
-                    validated[fn] = clone_default(v, bm_cls, materialize=True)
-        validated.update(preserved)
+            if pa._has_mutable_defaults:
+                _materialize_mut_defaults(pa, validated, bm_cls)
         return _hydrate_pa_instance(pa, validated, target, extras, preset, sset, context)
     except ve_cls:
         raise
     except Invalid:
-        _, errs = validate_fields_slow(pa, raw_dict, _remap_pa_input(pa, raw_dict)[0], strict, from_json, context, vinfo_cls, ve_cls, bm_cls)
-        raise ve_cls(format_validation_message(cname, errs), errors=errs, title=cname) from None
+        eff_map = mapped if mapped is not None else _remap_pa_input(pa, raw_dict)[0]
+        _, errs = validate_fields_slow(pa, raw_dict, eff_map, strict, from_json, context, vinfo_cls, ve_cls, bm_cls, collect_only=True)
+        raise ve_cls(None, errors=errs, title=cname) from None
     except (ValueError, AssertionError) as exc:
         errs = format_hook_exc(exc, (), data)
-        raise ve_cls(format_validation_message(cname, errs), errors=errs, title=cname) from exc
+        raise ve_cls(None, errors=errs, title=cname) from exc
 
 
-def run_into_pa(pa, data, target=None, strict=None, from_attributes=None, from_json=False, context=None):
+def _run_model_wraps(pa, data, runner, context):
     vinfo_cls, ve_cls = _RUNTIME['vinfo'], _RUNTIME['ve']
-    runner = lambda d: _run_pa_core(pa, d, target, strict, from_attributes, from_json, context)  # noqa: E731
     for mw_fn, ni in reversed(pa._model_wrap):
         prev, info, cls = runner, vinfo_cls(context=context), pa.cls
 
@@ -700,11 +762,26 @@ def run_into_pa(pa, data, target=None, strict=None, from_attributes=None, from_j
                     raise
                 except (ValueError, AssertionError) as exc:
                     errs = format_hook_exc(exc, (), d)
-                    raise ve_cls(format_validation_message(cls.__name__, errs), errors=errs, title=cls.__name__) from exc
+                    raise ve_cls(None, errors=errs, title=cls.__name__) from exc
             return _call
 
         runner = _wrap(mw_fn, ni, prev)
     return runner(data)
+
+
+def can_fast_dict(pa, obj):
+    return pa._fast_dict_ok and type(obj) is dict and (pa._extra_mode != 'allow' or obj.keys() <= pa._allowed_keys)
+
+
+def run_into_pa(pa, data, target=None, strict=None, from_attributes=None, from_json=False, context=None):
+    if target is None and strict is None and not from_json and context is None and can_fast_dict(pa, data):
+        try:
+            return fast_validate_dict(pa, data)
+        except _PydMultiError as exc:
+            raise _RUNTIME['ve'](None, errors=exc.errors, title=pa._cls_name) from None
+    if not pa._model_wrap:
+        return _run_pa_core(pa, data, target, strict, from_attributes, from_json, context)
+    return _run_model_wraps(pa, data, lambda d: _run_pa_core(pa, d, target, strict, from_attributes, from_json, context), context)
 
 
 def apply_assignment_pa(pa, inst, fname, value):

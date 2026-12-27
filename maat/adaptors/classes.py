@@ -521,24 +521,25 @@ def _detach_mutable_defaults(adaptor, root_dict):
     return root_dict
 
 
-def _wrap_dict(sub, d, stack):
+def _wrap_dict(sub_cls, sub_slotted, sub_nested, d, stack):
     if not isinstance(d, dict):
         return d
-    if sub._nested:
-        stack.append((sub._nested, d))
-    return _bind_instance_data(sub.cls, sub._is_slotted, d)
+    if sub_nested:
+        stack.append((sub_nested, d))
+    return _bind_instance_data(sub_cls, sub_slotted, d)
 
 
 def _hydrate_field(cur, key, kind, sub, stack):
     val = cur.get(key)
     if val is None:
         return
+    sub_cls, sub_slotted, sub_nested = sub._cls_ref(), sub._is_slotted, sub._nested
     if kind == 'single':
-        cur[key] = _wrap_dict(sub, val, stack)
+        cur[key] = _wrap_dict(sub_cls, sub_slotted, sub_nested, val, stack)
     elif kind == 'list' and isinstance(val, list):
-        cur[key] = [_wrap_dict(sub, item, stack) for item in val]
+        cur[key] = [_wrap_dict(sub_cls, sub_slotted, sub_nested, item, stack) for item in val]
     elif kind == 'aso' and isinstance(val, dict):
-        cur[key] = {k: _wrap_dict(sub, v, stack) for k, v in val.items()}
+        cur[key] = {k: _wrap_dict(sub_cls, sub_slotted, sub_nested, v, stack) for k, v in val.items()}
 
 
 def _unwrap_dict(v, sub_nested, stack):
@@ -606,9 +607,7 @@ class ClassAdaptor(Generic[T]):
         frames_box = []
         return _build_adaptor_graph(adaptor_cls, cls, frames_box)
 
-    @property
-    def cls(self) -> Type[T]:
-        return self._cls_ref()  # type: ignore[return-value]
+    cls = property(lambda s: s._cls_ref())  # type: ignore[assignment]
 
     def validate(self, data: Any, handle_all_errors: bool = False) -> Dict[str, Any]:
         out = _validate(
@@ -633,7 +632,7 @@ class ClassAdaptor(Generic[T]):
                 nested_specs, cur = stack.pop()
                 for key, kind, sub in nested_specs:
                     _hydrate_field(cur, key, kind, sub, stack)
-        return _bind_instance_data(self.cls, self._is_slotted, validated)
+        return _bind_instance_data(self._cls_ref(), self._is_slotted, validated)
 
     def to_instance(self, data: Any, handle_all_errors: bool = False) -> T:
         out = self._runner(
