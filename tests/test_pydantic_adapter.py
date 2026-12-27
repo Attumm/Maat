@@ -1102,7 +1102,20 @@ class TestPydanticAdapter(unittest.TestCase):
         self.assertEqual(len(collect_all_errors(edge_in, edge_schema, use_transforms=True)), 5)
 
         registered_transformation['strip_s'] = lambda s: s.strip()
+        registered_transformation['reject_row'] = lambda _d: (_ for _ in ()).throw(Invalid('bad row'))
         try:
+            ld_schema = {'rows': {'type': 'list_dicts', 'transform': 'reject_row', 'nested': {'v': {'type': 'int'}}}}
+            with self.assertRaises(Invalid) as ctx_ld:
+                scale({'rows': [{'v': 1}]}, ld_schema, handle_all_errors=True)
+            self.assertEqual([e['loc'] for e in ctx_ld.exception.errors], [('rows', 0)])
+
+            class MultiContainerDump(BaseModel):
+                xs: List[int]
+                mp: Dict[str, int]
+
+            mcd = MultiContainerDump(xs=[10, 20], mp={'keep': 1, 'drop': 2})
+            self.assertEqual(mcd.model_dump(include={'xs': {0}, 'mp': {'keep'}}), {'xs': [10], 'mp': {'keep': 1}})
+
             class UserRow:
                 age: int = {'min_amount': 1}
                 label: str = {'min_length': 2, 'pre_transform': 'strip_s'}
@@ -1120,6 +1133,7 @@ class TestPydanticAdapter(unittest.TestCase):
             self.assertEqual([e['loc'] for e in ctx_ti.exception.errors], [('age',), ('label',)])
         finally:
             registered_transformation.pop('strip_s', None)
+            registered_transformation.pop('reject_row', None)
 
 
 if __name__ == '__main__':
