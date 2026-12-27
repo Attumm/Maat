@@ -810,10 +810,10 @@ class TestPydanticAdapter(unittest.TestCase):
 
         td_ta = TypeAdapter(timedelta)
         self.assertEqual(td_ta.validate_python(timedelta(seconds=5)), timedelta(seconds=5))
-        self.assertEqual(td_ta.validate_python('45'), timedelta(seconds=45))
+        self.assertEqual(td_ta.validate_python('00:00:45'), timedelta(seconds=45))
         self.assertEqual(td_ta.validate_python('-P1DT2H3M4.5S'), timedelta(seconds=-(86400 + 7200 + 180 + 4.5)))
         self.assertEqual(td_ta.dump_python(timedelta(seconds=15), mode='json'), 'PT15S')
-        for bad_td in ('P', 'not-a-td', []):
+        for bad_td in ('45', 'P', 'not-a-td', []):
             with self.assertRaises(ValidationError):
                 td_ta.validate_python(bad_td)
 
