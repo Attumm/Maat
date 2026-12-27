@@ -610,12 +610,20 @@ class ClassAdaptor(Generic[T]):
     def cls(self) -> Type[T]:
         return self._cls_ref()  # type: ignore[return-value]
 
-    def validate(self, data: Any) -> Dict[str, Any]:
-        out = _validate(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    def validate(self, data: Any, handle_all_errors: bool = False) -> Dict[str, Any]:
+        out = _validate(
+            data if type(data) is dict else self.to_dict(data),
+            self.counter_dict,
+            handle_all_errors=handle_all_errors,
+        )
         return _detach_mutable_defaults(self, out) if self._has_mutable_defaults else out
 
-    def scale(self, data: Any) -> Dict[str, Any]:
-        out = _scale(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    def scale(self, data: Any, handle_all_errors: bool = False) -> Dict[str, Any]:
+        out = _scale(
+            data if type(data) is dict else self.to_dict(data),
+            self.counter_dict,
+            handle_all_errors=handle_all_errors,
+        )
         return _detach_mutable_defaults(self, out) if self._has_mutable_defaults else out
 
     def _hydrate(self, validated: Dict[str, Any]) -> T:
@@ -627,8 +635,12 @@ class ClassAdaptor(Generic[T]):
                     _hydrate_field(cur, key, kind, sub, stack)
         return _bind_instance_data(self.cls, self._is_slotted, validated)
 
-    def to_instance(self, data: Any) -> T:
-        out = self._runner(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    def to_instance(self, data: Any, handle_all_errors: bool = False) -> T:
+        out = self._runner(
+            data if type(data) is dict else self.to_dict(data),
+            self.counter_dict,
+            handle_all_errors=handle_all_errors,
+        )
         if self._has_mutable_defaults:
             _detach_mutable_defaults(self, out)
         return self._hydrate(out)
@@ -665,16 +677,16 @@ def compile_class(cls: Type[Any]) -> Dict[str, Any]:
     return _copy_tree(_get_adaptor(cls).counter_dict, materialize=True)
 
 
-def validate_class(data: Any, cls: Type[Any]) -> Dict[str, Any]:
-    return _get_adaptor(cls).validate(data)
+def validate_class(data: Any, cls: Type[Any], handle_all_errors: bool = False) -> Dict[str, Any]:
+    return _get_adaptor(cls).validate(data, handle_all_errors=handle_all_errors)
 
 
-def scale_class(data: Any, cls: Type[Any]) -> Dict[str, Any]:
-    return _get_adaptor(cls).scale(data)
+def scale_class(data: Any, cls: Type[Any], handle_all_errors: bool = False) -> Dict[str, Any]:
+    return _get_adaptor(cls).scale(data, handle_all_errors=handle_all_errors)
 
 
-def to_instance(data: Any, cls: Type[T]) -> T:
-    return _get_adaptor(cls).to_instance(data)
+def to_instance(data: Any, cls: Type[T], handle_all_errors: bool = False) -> T:
+    return _get_adaptor(cls).to_instance(data, handle_all_errors=handle_all_errors)
 
 
 def to_dict(obj: Any, cls: Optional[Type[Any]] = None) -> Dict[str, Any]:
