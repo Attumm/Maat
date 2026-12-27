@@ -215,27 +215,52 @@ def _validate(input_dict, counter_dict):  # noqa:C901
     return validated_items
 
 
-def _run_scalar_check(validation_func, key, val, item, pre_fn, post_fn, loc, errors):
-    try:
-        res = validation_func(key=key, val=pre_fn(val), **item)
-        post_fn(res)
-    except Invalid as exc:
-        errors.append({"loc": loc, "msg": str(exc)})
-
-
-def _collect_list_errors(key, val, item, pre_fn, post_fn, loc, errors):
+def _eval_all_list(key, val, item, pre_fn, post_fn, loc, errors):
     try:
         elem_func = types[item[NESTED][TYPE]]
     except KeyError:
         errors.append({"loc": loc, "msg": f"{item[NESTED].get(TYPE)} is not registered as type"})
-        return
-    if item.get(SKIPFAILED):
-        return
+        return []
+    out_list = item.get(EMPTYLIST, []) if len(val) == 0 else []
+    skip_failed = bool(item.get(SKIPFAILED))
     for idx, nested_item in enumerate(val):
-        _run_scalar_check(elem_func, key, nested_item, item[NESTED], pre_fn, post_fn, (*loc, idx), errors)
+        try:
+            out_list.append(post_fn(elem_func(key=key, val=pre_fn(nested_item), **item[NESTED])))
+        except Invalid as exc:
+            if not skip_failed:
+                errors.append({"loc": (*loc, idx), "msg": str(exc)})
+    return out_list
 
 
-def _collect_nested_errors(key, val, item, validation_func, pre_fn, post_fn, use_transforms, loc, errors):
+def _eval_all_list_dicts(val, item, pre_fn, post_fn, use_transforms, loc, errors):
+    out_list = []
+    skip_failed = bool(item.get(SKIPFAILED))
+    for idx, nested_item in enumerate(val):
+        item_loc = (*loc, idx)
+        item_errs = []
+        try:
+            sub_out = _run_all_dict(pre_fn(nested_item), item[NESTED], use_transforms, item_loc, item_errs)
+            if not item_errs:
+                out_list.append(post_fn(sub_out))
+        except Invalid as exc:
+            item_errs.append({"loc": item_loc, "msg": str(exc)})
+        if item_errs and not skip_failed:
+            errors.extend(item_errs)
+    return out_list
+
+
+def _eval_all_dict_field(val, item, pre_fn, post_fn, use_transforms, loc, validated_items, key, errors):
+    sub_errs = []
+    try:
+        sub_out = _run_all_dict(pre_fn(val), item[NESTED], use_transforms, loc, sub_errs)
+        if not sub_errs:
+            validated_items[key] = post_fn(sub_out)
+    except Invalid as exc:
+        sub_errs.append({"loc": loc, "msg": str(exc)})
+    errors.extend(sub_errs)
+
+
+def _eval_all_nested(key, val, item, validation_func, pre_fn, post_fn, use_transforms, loc, validated_items, errors):
     type_ = item[TYPE]
     if type_ not in (TYPEDICT, TYPELIST, TYPELISTDICTS, TYPEASOARR):
         errors.append({"loc": loc, "msg": f"type {type_} can't handle nested structures, use {TYPEASOARR}, {TYPELISTDICTS}, {TYPEDICT} instead"})
@@ -246,15 +271,16 @@ def _collect_nested_errors(key, val, item, validation_func, pre_fn, post_fn, use
         errors.append({"loc": loc, "msg": str(exc)})
         return
     if type_ == TYPEDICT:
-        _collect_dict_tree(pre_fn(val), item[NESTED], use_transforms, loc, errors)
+        _eval_all_dict_field(val, item, pre_fn, post_fn, use_transforms, loc, validated_items, key, errors)
     elif type_ == TYPELIST:
-        _collect_list_errors(key, val, item, pre_fn, post_fn, loc, errors)
-    elif type_ == TYPELISTDICTS and not item.get(SKIPFAILED):
-        for idx, nested_item in enumerate(val):
-            _collect_dict_tree(pre_fn(nested_item), item[NESTED], use_transforms, (*loc, idx), errors)
-    elif type_ == TYPEASOARR:
-        for nested_key, nested_val in val.items():
-            _collect_dict_tree(nested_val, item[NESTED], False, (*loc, nested_key), errors)
+        validated_items[key] = _eval_all_list(key, val, item, pre_fn, post_fn, loc, errors)
+    elif type_ == TYPELISTDICTS:
+        validated_items[key] = _eval_all_list_dicts(val, item, pre_fn, post_fn, use_transforms, loc, errors)
+    else:
+        validated_items[key] = {
+            nk: _run_all_dict(nv, item[NESTED], False, (*loc, nk), errors)
+            for nk, nv in val.items()
+        }
 
 
 def _resolve_field_transforms(item, use_transforms):
@@ -264,44 +290,56 @@ def _resolve_field_transforms(item, use_transforms):
     return get_transformation_func(item, PRETRANSFORM), get_transformation_func(item, TRANSFORM)
 
 
-def _collect_single_key(key, item, input_dict, use_transforms, prefix, errors):
+def _lookup_validator_and_transforms(item, use_transforms, loc, errors):
+    try:
+        return types[item[TYPE]], *_resolve_field_transforms(item, use_transforms)
+    except KeyError:
+        errors.append({"loc": loc, "msg": f"{item.get(TYPE)} is not registered as type"})
+    except Invalid as exc:
+        errors.append({"loc": loc, "msg": str(exc)})
+    return None, None, None
+
+
+def _eval_all_single_key(key, item, input_dict, use_transforms, prefix, validated_items, errors):
     loc = (*prefix, key)
     if key not in input_dict:
-        if DEFAULT not in item and not item.get(OPTIONAL):
+        if DEFAULT in item:
+            validated_items[key] = item[DEFAULT]
+        elif not item.get(OPTIONAL):
             errors.append({"loc": loc, "msg": f'key:"{key}" is not set'})
         return
     val = input_dict[key]
     if val is None and item.get(NULLABLE):
+        validated_items[key] = None
         return
-    try:
-        validation_func = types[item[TYPE]]
-        pre_fn, post_fn = _resolve_field_transforms(item, use_transforms)
-    except KeyError:
-        errors.append({"loc": loc, "msg": f"{item.get(TYPE)} is not registered as type"})
-        return
-    except Invalid as exc:
-        errors.append({"loc": loc, "msg": str(exc)})
+    validation_func, pre_fn, post_fn = _lookup_validator_and_transforms(item, use_transforms, loc, errors)
+    if validation_func is None:
         return
     if NESTED not in item:
-        _run_scalar_check(validation_func, key, val, item, pre_fn, post_fn, loc, errors)
+        try:
+            validated_items[key] = post_fn(validation_func(key=key, val=pre_fn(val), **item))
+        except Invalid as exc:
+            errors.append({"loc": loc, "msg": str(exc)})
     else:
-        _collect_nested_errors(key, val, item, validation_func, pre_fn, post_fn, use_transforms, loc, errors)
+        _eval_all_nested(key, val, item, validation_func, pre_fn, post_fn, use_transforms, loc, validated_items, errors)
 
 
-def _collect_dict_tree(input_dict, counter_dict, use_transforms, prefix, errors):
+def _run_all_dict(input_dict, counter_dict, use_transforms, prefix, errors):
     if not isinstance(input_dict, dict):
         errors.append({"loc": prefix, "msg": f"{input_dict} not a dictionary but is of type {type(input_dict).__name__}"})
-        return
+        return {}
+    validated_items = {}
     for key, item in counter_dict.items():
-        _collect_single_key(key, item, input_dict, use_transforms, prefix, errors)
+        _eval_all_single_key(key, item, input_dict, use_transforms, prefix, validated_items, errors)
     for extra_key in input_dict:
         if extra_key not in counter_dict:
             errors.append({"loc": (*prefix, extra_key), "msg": f'invalid key: "{extra_key}"'})
+    return validated_items
 
 
 def collect_all_errors(input_dict, counter_dict, use_transforms=False):
     errors = []
-    _collect_dict_tree(input_dict, counter_dict, use_transforms, (), errors)
+    _run_all_dict(input_dict, counter_dict, use_transforms, (), errors)
     return errors
 
 
@@ -310,20 +348,20 @@ def _format_collected_errors(errors):
 
 
 def scale(input_dict, counter_dict, handle_all_errors=False):
-    try:
+    if not handle_all_errors:
         return _scale(input_dict, counter_dict)
-    except Invalid as exc:
-        if handle_all_errors:
-            errors = collect_all_errors(input_dict, counter_dict, use_transforms=True) or [{"loc": (), "msg": str(exc)}]
-            raise Invalid(_format_collected_errors(errors), errors=errors) from None
-        raise
+    errors = []
+    out = _run_all_dict(input_dict, counter_dict, True, (), errors)
+    if errors:
+        raise Invalid(_format_collected_errors(errors), errors=errors)
+    return out
 
 
 def validate(input_dict, counter_dict, handle_all_errors=False):
-    try:
+    if not handle_all_errors:
         return _validate(input_dict, counter_dict)
-    except Invalid as exc:
-        if handle_all_errors:
-            errors = collect_all_errors(input_dict, counter_dict, use_transforms=False) or [{"loc": (), "msg": str(exc)}]
-            raise Invalid(_format_collected_errors(errors), errors=errors) from None
-        raise
+    errors = []
+    out = _run_all_dict(input_dict, counter_dict, False, (), errors)
+    if errors:
+        raise Invalid(_format_collected_errors(errors), errors=errors)
+    return out

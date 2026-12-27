@@ -465,8 +465,6 @@ def _format_hook_exc_errors(
     prefix: Tuple[Union[str, int], ...],
     raw_data: Any,
 ) -> List[Dict[str, Any]]:
-    if isinstance(exc, ValidationError):
-        return [{**e, 'loc': (*prefix, *e['loc'])} for e in exc.errors()]
     msg = f'Value error, {exc}' if isinstance(exc, ValueError) else f'Assertion failed, {exc}'
     tp = 'value_error' if isinstance(exc, ValueError) else 'assertion_error'
     return [{'type': tp, 'loc': prefix, 'msg': msg, 'input': raw_data, 'ctx': {'error': exc}}]
@@ -932,25 +930,12 @@ class PydanticAdapter(Generic[T]):
 
     def _collect_errors(
         self,
-        raw_data: Any,
+        cur: Dict[str, Any],
         prefix: Tuple[Union[str, int], ...],
         strict_override: Optional[bool] = None,
-        from_attributes: Optional[bool] = None,
         from_json: bool = False,
         context: Any = None,
     ) -> List[Dict[str, Any]]:
-        cls = self.cls
-        cur = raw_data
-        info = ValidationInfo(context=context)
-        for mv_fn, needs_info in self._model_before:
-            try:
-                cur = mv_fn(cls, cur, info) if needs_info else mv_fn(cls, cur)
-            except (ValueError, AssertionError) as exc:
-                return _format_hook_exc_errors(exc, prefix, raw_data)
-
-        if not isinstance(cur, dict):
-            cur = self._try_extract_object_dict(cur, from_attributes) or {}
-
         mapped, _, _ = self._remap_input_dict(cur)
         _, errors = self._validate_fields_with_hooks(cur, mapped, prefix, strict_override, from_json, context)
         return errors
@@ -998,15 +983,18 @@ class PydanticAdapter(Generic[T]):
         except ValidationError as exc:
             raise _PydMultiError(exc.errors()) from exc
 
-    def _apply_model_before_only(self, data: Any, context: Any) -> Any:
+    def _apply_model_before_only(self, data: Any, cls_name: str, context: Any) -> Any:
         cls = self.cls
         cur = data
         info = ValidationInfo(context=context)
         for mv_fn, needs_info in self._model_before:
             try:
                 cur = mv_fn(cls, cur, info) if needs_info else mv_fn(cls, cur)
+            except ValidationError:
+                raise
             except (ValueError, AssertionError) as exc:
-                raise Invalid(str(exc)) from exc
+                errs = _format_hook_exc_errors(exc, (), data)
+                raise ValidationError(_format_validation_message(cls_name, errs), errors=errs, title=cls_name) from exc
         return cur
 
     def _prepare_input_dict(
@@ -1016,7 +1004,7 @@ class PydanticAdapter(Generic[T]):
         from_attributes: Optional[bool],
         context: Any,
     ) -> Tuple[Dict[str, Any], Optional[frozenset]]:
-        pre_data = self._apply_model_before_only(data, context) if self._model_before else data
+        pre_data = self._apply_model_before_only(data, cls_name, context) if self._model_before else data
         if type(pre_data) is dict:
             return pre_data, None
         if isinstance(pre_data, dict):
@@ -1058,6 +1046,7 @@ class PydanticAdapter(Generic[T]):
         context: Any,
     ) -> T:
         cls_name = self.cls.__name__
+        raw_dict: Dict[str, Any] = {}
         try:
             raw_dict, preset_keys = self._prepare_input_dict(data, cls_name, from_attributes, context)
             mapped, extras, set_names = self._remap_input_dict(raw_dict)
@@ -1080,7 +1069,7 @@ class PydanticAdapter(Generic[T]):
         except ValidationError:
             raise
         except Invalid:
-            errs = self._collect_errors(data, (), strict_override=strict, from_attributes=from_attributes, from_json=from_json, context=context)
+            errs = self._collect_errors(raw_dict, (), strict_override=strict, from_json=from_json, context=context)
             raise ValidationError(_format_validation_message(cls_name, errs), errors=errs, title=cls_name) from None
         except (ValueError, AssertionError) as exc:
             errs = _format_hook_exc_errors(exc, (), data)
@@ -1118,15 +1107,28 @@ class PydanticAdapter(Generic[T]):
             runner = _make_mw(mw_fn, needs_info, prev)
         return runner(data)
 
-    def _validate_field_assignment(self, inst: Any, fname: str, value: Any) -> Any:
+    def _apply_field_assignment(self, inst: Any, fname: str, value: Any) -> None:
         cls_name = self.cls.__name__
         cur_data = dict(_instance_to_shallow_dict(inst))
         info = ValidationInfo(field_name=fname, data=cur_data)
         try:
-            return self._eval_single_field_pipeline(fname, self._counter_dict[fname], value, info, None, False)
+            coerced = self._eval_single_field_pipeline(fname, self._counter_dict[fname], value, info, None, False)
         except (_PydFieldError, _PydMultiError) as exc:
             errs = _err_to_list(exc, (fname,))
             raise ValidationError(_format_validation_message(cls_name, errs), errors=errs, title=cls_name) from exc
+        had_prev = hasattr(inst, fname)
+        prev_val = getattr(inst, fname, None)
+        object.__setattr__(inst, fname, coerced)
+        if self._model_after:
+            ma_info = ValidationInfo()
+            try:
+                for ma_fn, needs_info in self._model_after:
+                    ma_fn(inst, ma_info) if needs_info else ma_fn(inst)
+            except (ValueError, AssertionError) as exc:
+                if had_prev:
+                    object.__setattr__(inst, fname, prev_val)
+                errs = _format_hook_exc_errors(exc, (), inst)
+                raise ValidationError(_format_validation_message(cls_name, errs), errors=errs, title=cls_name) from exc
 
     def validate_python(
         self,
@@ -1371,8 +1373,9 @@ def _base_setattr(self: Any, name: str, value: Any) -> None:
         _raise_frozen_err(cls.__name__, 'frozen_field', 'Field is frozen', name, value)
     if name in pa._allowed_keys:
         if pa._validate_assignment:
-            value = pa._validate_field_assignment(self, name, value)
-        object.__setattr__(self, name, value)
+            pa._apply_field_assignment(self, name, value)
+        else:
+            object.__setattr__(self, name, value)
         add_field_to_set(self, name)
         return
     if name.startswith('_') or _has_cls_attr(cls, name):

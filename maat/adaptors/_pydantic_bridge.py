@@ -17,12 +17,18 @@ _SLOTTED_FIELDS_SET: 'Dict[int, frozenset]' = {}
 _EXTRA_DATA: 'Dict[int, Tuple[weakref.ref[Any], Dict[str, Any]]]' = {}
 
 
+def _cleanup_slotted(self: Any) -> None:
+    _SLOTTED_FIELDS_SET.pop(id(self), None)
+
+
 def record_fields_set(inst: Any, keys: frozenset) -> None:
     oid = id(inst)
     try:
         ref = weakref.ref(inst, lambda _r, i=oid: _FIELDS_SET.pop(i, None))
     except TypeError:
-        _SLOTTED_FIELDS_SET.clear() if len(_SLOTTED_FIELDS_SET) >= 4096 else None
+        cls = type(inst)
+        if '__del__' not in cls.__dict__:
+            setattr(cls, '__del__', _cleanup_slotted)
         _SLOTTED_FIELDS_SET[oid] = keys
         return
     _FIELDS_SET[oid] = (ref, keys)
@@ -99,13 +105,16 @@ def normalize_json_scalar(val: Any) -> Any:
     return val
 
 
-def split_inc_exc(rule: Any, key: str) -> Tuple[bool, Any]:
+def split_inc_exc(rule: Any, key: Any) -> Tuple[bool, Any]:
     if isinstance(rule, dict):
-        if key not in rule:
-            return False, None
-        sub = rule[key]
-        return (True, True) if sub is True else (True, sub)
-    return (key in rule), True
+        if key in rule:
+            sub = rule[key]
+            return (True, True) if sub is True else (True, sub)
+        if '__all__' in rule:
+            sub = rule['__all__']
+            return (True, True) if sub is True else (True, sub)
+        return False, None
+    return (key in rule or '__all__' in rule), True
 
 
 def should_skip_by_inc_exc(fname: str, include: Any, exclude: Any) -> Tuple[bool, Any, Any]:
@@ -149,23 +158,30 @@ def dump_any_value(
             exclude_defaults=exclude_defaults,
         )
     if isinstance(val, dict):
-        return {
-            (str(k) if mode == 'json' else k): dump_any_value(
-                v, mode=mode, by_alias=by_alias, include=None, exclude=None,
+        out_d = {}
+        for k, v in val.items():
+            skip_k, sub_i, sub_x = should_skip_by_inc_exc(k, include, exclude)
+            if skip_k:
+                continue
+            out_d[str(k) if mode == 'json' else k] = dump_any_value(
+                v, mode=mode, by_alias=by_alias, include=sub_i, exclude=sub_x,
                 exclude_none=exclude_none, exclude_unset=exclude_unset,
                 exclude_defaults=exclude_defaults, adapter_lookup=adapter_lookup,
             )
-            for k, v in val.items()
-        }
+        return out_d
     if isinstance(val, (list, tuple, set, frozenset)):
-        items = [
-            dump_any_value(
-                x, mode=mode, by_alias=by_alias, include=None, exclude=None,
-                exclude_none=exclude_none, exclude_unset=exclude_unset,
-                exclude_defaults=exclude_defaults, adapter_lookup=adapter_lookup,
+        items = []
+        for idx, x in enumerate(val):
+            skip_x, sub_i, sub_x = should_skip_by_inc_exc(idx, include, exclude)
+            if skip_x:
+                continue
+            items.append(
+                dump_any_value(
+                    x, mode=mode, by_alias=by_alias, include=sub_i, exclude=sub_x,
+                    exclude_none=exclude_none, exclude_unset=exclude_unset,
+                    exclude_defaults=exclude_defaults, adapter_lookup=adapter_lookup,
+                )
             )
-            for x in val
-        ]
         if mode == 'json' or isinstance(val, list):
             return items
         if isinstance(val, tuple):
