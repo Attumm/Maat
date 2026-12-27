@@ -1,12 +1,15 @@
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
+import decimal
 import enum
 import gc
+import importlib.machinery
 import json
 import os
 import sys
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Set, Tuple
+import types as _py_types
+from typing import Any, ClassVar, Dict, Generic, List, Literal, Optional, Set, Tuple, TypeVar, Union
 import unittest
 from uuid import UUID
 import weakref
@@ -23,12 +26,19 @@ from maat import (  # noqa: E402
     PydanticAdapter,
     TypeAdapter,
     ValidationError,
+    collect_all_errors,
     field_validator,
     model_validator,
     pydantic_model,
     registered_transformation,
+    scale,
+    scale_class,
+    to_instance,
     types,
+    validate,
+    validate_class,
 )
+from maat.adaptors import _pydantic_bridge as _pb  # noqa: E402
 from maat.adaptors.pydantic import (  # noqa: E402
     BaseModel as SubBaseModel,
     ConfigDict as SubConfigDict,
@@ -311,7 +321,7 @@ class TestPydanticAdapter(unittest.TestCase):
         # Cover remaining scalar/container error codes (string_unicode, string_too_long, pattern,
         # finite_number, float_parsing, float_type, bool_type, uuid_type, datetime_type,
         # date_from_datetime_inexact, date_type, time_type, multiple_of, set_type, list_type, dict_type, dict bounds/key)
-        self.assertEqual(TypeAdapter(Literal['only']).json_schema(), {'enum': ['only'], 'type': 'string'})
+        self.assertEqual(TypeAdapter(Literal['only']).json_schema(), {'const': 'only', 'type': 'string'})
         self.assertEqual(TypeAdapter(Literal[1, 2]).json_schema(), {'enum': [1, 2], 'type': 'integer'})
         self.assertEqual(TypeAdapter(Literal[1, 2.5]).json_schema(), {'enum': [1, 2.5], 'type': 'number'})
         self.assertEqual(TypeAdapter(Literal[True, False]).json_schema(), {'enum': [True, False], 'type': 'boolean'})
@@ -532,18 +542,19 @@ class TestPydanticAdapter(unittest.TestCase):
         self.assertEqual(set(schema['required']), {'request_id', 'query', 'location'})
 
         props = schema['properties']
-        self.assertEqual(props['request_id'], {'type': 'string', 'format': 'uuid'})
+        self.assertEqual(props['request_id'], {'type': 'string', 'format': 'uuid', 'title': 'Request Id'})
         self.assertEqual(props['query']['minLength'], 1)
         self.assertEqual(props['query']['maxLength'], 120)
         self.assertEqual(props['query']['pattern'], r'^[A-Za-z0-9 ,.-]+$')
         self.assertEqual(props['guests']['exclusiveMinimum'], 0)
         self.assertEqual(props['guests']['maximum'], 16)
-        self.assertEqual(props['tier'], {'enum': ['budget', 'standard', 'luxury'], 'type': 'string', 'default': 'standard'})
+        self.assertEqual(props['tier'], {'enum': ['budget', 'standard', 'luxury'], 'type': 'string', 'default': 'standard', 'title': 'Tier'})
         self.assertIn('anyOf', props['max_price'])
         self.assertEqual(props['tags']['minItems'], 1)
         self.assertEqual(props['tags']['maxItems'], 5)
-        self.assertEqual(props['alternates']['items']['title'], 'ToolLocation')
-        self.assertEqual(props['by_region']['additionalProperties']['title'], 'ToolLocation')
+        self.assertEqual(props['alternates']['items'], {'$ref': '#/$defs/ToolLocation'})
+        self.assertEqual(props['by_region']['additionalProperties'], {'$ref': '#/$defs/ToolLocation'})
+        self.assertEqual(schema['$defs']['ToolLocation']['title'], 'ToolLocation')
 
         # Strict OpenAI / MCP function-calling tool schema always sets additionalProperties=False
         tool_def = SearchHotelsTool.model_tool_schema()
@@ -788,6 +799,327 @@ class TestPydanticAdapter(unittest.TestCase):
                 sys.modules.pop('pydantic_core', None)
             else:
                 sys.modules['pydantic_core'] = saved
+
+    def test_decimal_timedelta_nonetype_and_iso_edge_cases(self):
+        self.assertEqual(TypeAdapter(decimal.Decimal).validate_python(decimal.Decimal('2.5')), decimal.Decimal('2.5'))
+        self.assertEqual(TypeAdapter(decimal.Decimal).validate_python(3), decimal.Decimal(3))
+        self.assertEqual(TypeAdapter(decimal.Decimal).validate_python(1.25), decimal.Decimal('1.25'))
+        for bad_dec in (float('inf'), 'NaN', 'bad-dec', []):
+            with self.assertRaises(ValidationError):
+                TypeAdapter(decimal.Decimal).validate_python(bad_dec)
+
+        td_ta = TypeAdapter(timedelta)
+        self.assertEqual(td_ta.validate_python(timedelta(seconds=5)), timedelta(seconds=5))
+        self.assertEqual(td_ta.validate_python('45'), timedelta(seconds=45))
+        self.assertEqual(td_ta.validate_python('-P1DT2H3M4.5S'), timedelta(seconds=-(86400 + 7200 + 180 + 4.5)))
+        self.assertEqual(td_ta.dump_python(timedelta(seconds=15), mode='json'), 'PT15S')
+        for bad_td in ('P', 'not-a-td', []):
+            with self.assertRaises(ValidationError):
+                td_ta.validate_python(bad_td)
+
+        class _SmallIntEnum(enum.IntEnum):
+            ONE = 1
+
+        with self.assertRaises(ValidationError):
+            TypeAdapter(type(None)).validate_python(1)
+        self.assertEqual(TypeAdapter(datetime).validate_python('2020-01-02'), datetime(2020, 1, 2))
+        self.assertEqual(TypeAdapter(Dict[int, Any]).validate_python({'1': {'raw': 1}}), {1: {'raw': 1}})
+        for tp, bad_val in (
+            (datetime, '2020-02-30T00:00:00'),
+            (time, 90000),
+            (time, '12:00:00+29:00'),
+            (_SmallIntEnum, '99'),
+            (Union[list, int], 'neither'),
+        ):
+            with self.assertRaises(ValidationError):
+                TypeAdapter(tp).validate_python(bad_val)
+
+        if sys.version_info >= (3, 9):
+            from typing import Annotated
+            ta_u = TypeAdapter(Union[Annotated[int, Field(gt=10)], float])
+            self.assertEqual(ta_u.validate_python(5), 5.0)
+
+    def test_generics_validators_error_json_and_field_info_helpers(self):
+        U = TypeVar('U')
+
+        class Box(BaseModel, Generic[U]):
+            items: List[U]
+            opt: Optional[U] = None
+            fixed: int = 1
+
+        BoxInt1 = Box[int]
+        BoxInt2 = Box[int]
+        self.assertIs(BoxInt1, BoxInt2)
+        b = BoxInt1(items=['1', '2'], opt='3')
+        self.assertEqual((b.items, b.opt, b.fixed), ([1, 2], 3, 1))
+        if sys.version_info >= (3, 9):
+            class Py39Gen(BaseModel, Generic[U]):
+                xs: list[U]
+
+            self.assertEqual(Py39Gen[int](xs=['4']).xs, [4])
+
+        class HookFailures(BaseModel):
+            model_config = ConfigDict(from_attributes=True)
+            x: int = Field(default=1, ge=0)
+            y: int = Field(default_factory=lambda: 2)
+
+            @field_validator('x', mode='wrap')
+            @classmethod
+            def bad_field_wrap(cls, v, handler):
+                if v == -999:
+                    raise ValueError('bad wrap value')
+                if v == -888:
+                    return handler('not_int')
+                return handler(v)
+
+            @model_validator(mode='wrap')
+            @classmethod
+            def bad_model_wrap(cls, data, handler):
+                if isinstance(data, dict) and data.get('boom'):
+                    raise ValueError('model wrap boom')
+                return handler(data)
+
+        self.assertEqual(HookFailures.model_validate_strings({'x': '7'}).x, 7)
+        self.assertEqual(TypeAdapter(int).validate_strings('8'), 8)
+        for bad_kw in ({'x': -999}, {'x': -888}, {'boom': True, 'x': 1}):
+            with self.assertRaises(ValidationError):
+                HookFailures(**bad_kw)
+        with self.assertRaises(ValidationError) as ctx_attr:
+            HookFailures.model_validate([1, 2, 3])
+        self.assertEqual(ctx_attr.exception.errors()[0]['type'], 'model_attributes_type')
+
+        class TwoFieldAttr(BaseModel):
+            model_config = ConfigDict(from_attributes=True)
+            a: int
+            b: int
+
+        class BadObj:
+            a = 'bad'
+            b = 'bad'
+
+        with self.assertRaises(ValidationError) as ctx_attr_err:
+            TwoFieldAttr.model_validate(BadObj())
+        self.assertEqual(len(ctx_attr_err.exception.errors()), 2)
+        with self.assertRaises(ValidationError) as ctx_not_obj:
+            TwoFieldAttr.model_validate([1, 2])
+        self.assertEqual(ctx_not_obj.exception.errors()[0]['type'], 'model_attributes_type')
+
+        with self.assertRaises(ValidationError) as ctx_jtype:
+            HookFailures.model_validate_json(123)  # type: ignore[arg-type]
+        self.assertEqual(ctx_jtype.exception.errors()[0]['type'], 'json_type')
+
+        ve = ValidationError('msg', [{'type': 't', 'loc': ('x',), 'msg': 'm', 'input': {'inf': float('inf'), 'obj': object()}}])
+        self.assertIn('"inf"', ve.json())
+
+        fi_x = HookFailures.model_fields['x']
+        fi_y = HookFailures.model_fields['y']
+        self.assertIsNone(fi_x.default_factory)
+        self.assertTrue(callable(fi_y.default_factory))
+        self.assertEqual(fi_x.get_default(), 1)
+        self.assertEqual(fi_y.get_default(call_default_factory=True), 2)
+        self.assertEqual(fi_y.metadata, [])
+        self.assertEqual(len(fi_x.metadata), 1)
+
+        class PlainConstruct(BaseModel):
+            a: int = 1
+
+        pc = PlainConstruct.model_construct(extra_raw=9)
+        self.assertEqual(pc.__dict__['extra_raw'], 9)
+        raw_untracked = object.__new__(PlainConstruct)
+        raw_untracked.__dict__['a'] = 5
+        self.assertEqual(raw_untracked.model_fields_set, {'a'})
+
+    def test_simulated_pydantic_import_bridge_and_wrap_core_schema(self):
+        saved_pyd = sys.modules.get('pydantic')
+        saved_pc = sys.modules.get('pydantic_core')
+        saved_installed = _pb._BRIDGE_STATE['installed']
+
+        class FakeModelMeta(type):
+            __subclasscheck__ = type.__subclasscheck__
+            __instancecheck__ = type.__instancecheck__
+
+        class FakePydBaseModel(metaclass=FakeModelMeta):
+            pass
+
+        fake_pyd = _py_types.ModuleType('pydantic')
+        fake_pyd.BaseModel = FakePydBaseModel  # type: ignore[attr-defined]
+        fake_pyd.Field = lambda **kw: ('pyd_field', kw)  # type: ignore[attr-defined]
+
+        class FakeWrapCS:
+            @staticmethod
+            def dict_schema():
+                return {'type': 'dict'}
+
+            @staticmethod
+            def model_fields_schema(fields, model_name='', from_attributes=False):
+                return {'type': 'model-fields', 'from_attributes': from_attributes}
+
+            @staticmethod
+            def plain_serializer_function_ser_schema(fn, return_schema=None, info_arg=False):
+                return {'ser': fn, 'info_arg': info_arg}
+
+            @staticmethod
+            def with_info_wrap_validator_function(fn, inner, ref=None, serialization=None):
+                return {'fn': fn, 'inner': inner, 'ref': ref, 'serialization': serialization}
+
+        fake_pc = _py_types.ModuleType('pydantic_core')
+        fake_pc.PydanticUndefined = '<undef>'  # type: ignore[attr-defined]
+        fake_pc.core_schema = FakeWrapCS  # type: ignore[attr-defined]
+
+        class FakeLoader:
+            def exec_module(self, mod):
+                mod.BaseModel = FakePydBaseModel
+                mod.Field = fake_pyd.Field
+
+        class FakeFinder:
+            def find_spec(self, fullname, path, target=None):
+                if fullname == 'pydantic':
+                    return importlib.machinery.ModuleSpec('pydantic', FakeLoader())
+                return None
+
+        finder = FakeFinder()
+        hook = _pb._PydanticImportHook(BaseModel)
+        sys.meta_path.insert(0, finder)
+        try:
+            _pb._BRIDGE_STATE['installed'] = False
+            spec = hook.find_spec('pydantic', None)
+            self.assertIsNotNone(spec)
+            mod = _py_types.ModuleType('pydantic')
+            spec.loader.exec_module(mod)  # type: ignore[union-attr]
+            self.assertTrue(issubclass(BaseModel, FakePydBaseModel))
+
+            sys.modules['pydantic'] = fake_pyd
+            sys.modules['pydantic_core'] = fake_pc
+
+            class BridgedModel(BaseModel):
+                a: int = Field(ge=1)
+                b: str
+
+            self.assertTrue(isinstance(BridgedModel(a=1, b='ok'), FakePydBaseModel))
+            self.assertEqual(BridgedModel.model_fields['b'].get_default(), '<undef>')
+            self.assertEqual(BridgedModel.model_fields['a'].metadata, [('pyd_field', {'ge': 1})])
+
+            cs_dict = BridgedModel.__get_pydantic_core_schema__(BridgedModel, None)
+
+            class SrcObj:
+                a = 3
+                b = 'hi'
+
+            res = cs_dict['fn'](SrcObj(), lambda v: v, None)
+            self.assertEqual((res.a, res.b), (3, 'hi'))
+        finally:
+            sys.meta_path.remove(finder)
+            _pb._BRIDGE_STATE['installed'] = saved_installed
+            if saved_pyd is None:
+                sys.modules.pop('pydantic', None)
+            else:
+                sys.modules['pydantic'] = saved_pyd
+            if saved_pc is None:
+                sys.modules.pop('pydantic_core', None)
+            else:
+                sys.modules['pydantic_core'] = saved_pc
+
+    def test_maat_handle_all_errors_and_collect_all_errors(self):
+        schema = {
+            'id': {'type': 'int', 'min_amount': 1},
+            'name': {'type': 'str', 'min_length': 2},
+            'opt': {'type': 'str', 'optional': True},
+            'def_v': {'type': 'int', 'default': 10},
+            'null_v': {'type': 'str', 'nullable': True},
+            'tags': {'type': 'list', 'nested': {'type': 'int'}},
+            'skipped_tags': {'type': 'list', 'skip_failed': True, 'nested': {'type': 'int'}},
+            'addr': {'type': 'dict', 'nested': {'city': {'type': 'str', 'min_length': 2}}},
+            'items': {'type': 'list_dicts', 'nested': {'qty': {'type': 'int', 'min_amount': 1}}},
+            'by_key': {'type': 'aso_array', 'nested': {'score': {'type': 'int'}}},
+        }
+        valid_payload = {
+            'id': 1,
+            'name': 'ab',
+            'null_v': None,
+            'tags': [1, 2],
+            'skipped_tags': [1, 'ignored'],
+            'addr': {'city': 'NY'},
+            'items': [{'qty': 3}],
+            'by_key': {'k1': {'score': 5}},
+        }
+        self.assertEqual(validate(valid_payload, schema, handle_all_errors=True)['id'], 1)
+        self.assertEqual(scale(valid_payload, schema, handle_all_errors=True)['def_v'], 10)
+
+        with self.assertRaises(Invalid) as ctx_early:
+            validate({'id': -1, 'extra_x': 1}, schema)
+        self.assertIsNone(ctx_early.exception.errors)
+
+        bad_payload = {
+            'id': -1,
+            'null_v': None,
+            'tags': [1, 'bad_tag', 'bad_tag_2'],
+            'skipped_tags': ['skipped_ok'],
+            'addr': {'city': 'X', 'extra_nested': 9},
+            'items': [{'qty': 0}, 'not_a_dict'],
+            'by_key': {'k1': {'score': 'nan'}},
+            'unexpected_top': True,
+        }
+        with self.assertRaises(Invalid) as ctx_all:
+            validate(bad_payload, schema, handle_all_errors=True)
+        locs = [e['loc'] for e in ctx_all.exception.errors]
+        self.assertEqual(locs, [
+            ('id',),
+            ('name',),
+            ('tags', 1),
+            ('tags', 2),
+            ('addr', 'city'),
+            ('addr', 'extra_nested'),
+            ('items', 0, 'qty'),
+            ('items', 1),
+            ('by_key', 'k1', 'score'),
+            ('unexpected_top',),
+        ])
+
+        with self.assertRaises(Invalid) as ctx_nondict:
+            validate('not_a_dict', {'a': {'type': 'int'}}, handle_all_errors=True)
+        self.assertEqual(ctx_nondict.exception.errors[0]['loc'], ())
+
+        edge_schema = {
+            'bad_type': {'type': 'no_such_type'},
+            'bad_list_elem_type': {'type': 'list', 'nested': {'type': 'no_such_elem'}},
+            'bad_nested_kind': {'type': 'int', 'nested': {'type': 'int'}},
+            'bad_container_val': {'type': 'list', 'nested': {'type': 'int'}},
+            'bad_tx': {'type': 'str', 'pre_transform': 'missing_tx'},
+        }
+        edge_in = {
+            'bad_type': 1,
+            'bad_list_elem_type': [1],
+            'bad_nested_kind': 1,
+            'bad_container_val': 'not_a_list',
+            'bad_tx': 'hi',
+        }
+        with self.assertRaises(Invalid) as ctx_scale:
+            scale(edge_in, edge_schema, handle_all_errors=True)
+        self.assertEqual(
+            [e['loc'] for e in ctx_scale.exception.errors],
+            [('bad_type',), ('bad_list_elem_type',), ('bad_nested_kind',), ('bad_container_val',), ('bad_tx',)],
+        )
+        self.assertEqual(len(collect_all_errors(edge_in, edge_schema, use_transforms=True)), 5)
+
+        registered_transformation['strip_s'] = lambda s: s.strip()
+        try:
+            class UserRow:
+                age: int = {'min_amount': 1}
+                label: str = {'min_length': 2, 'pre_transform': 'strip_s'}
+
+            with self.assertRaises(Invalid) as ctx_vc:
+                validate_class({'age': 0, 'label': 'a'}, UserRow, handle_all_errors=True)
+            self.assertEqual([e['loc'] for e in ctx_vc.exception.errors], [('age',), ('label',)])
+
+            with self.assertRaises(Invalid) as ctx_sc:
+                scale_class({'age': 0, 'label': ' a '}, UserRow, handle_all_errors=True)
+            self.assertEqual([e['loc'] for e in ctx_sc.exception.errors], [('age',), ('label',)])
+
+            with self.assertRaises(Invalid) as ctx_ti:
+                to_instance({'age': 0, 'label': 'a'}, UserRow, handle_all_errors=True)
+            self.assertEqual([e['loc'] for e in ctx_ti.exception.errors], [('age',), ('label',)])
+        finally:
+            registered_transformation.pop('strip_s', None)
 
 
 if __name__ == '__main__':
