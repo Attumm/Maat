@@ -1787,6 +1787,22 @@ class TestSuiteDocsViaClassAdaptor(_AdaptorHarnessMixin, _mod_docs.TestValidatio
 class TestSuiteEncryptDecryptViaClassAdaptor(_AdaptorHarnessMixin, _mod_encrypt.TestEncryptDecrypt):
     _patch_targets = (_mod_encrypt,)
 
+    def _run_via_adaptor(self, mode, input_dict, counter_dict):
+        cls = counter_dict_to_class(counter_dict)
+        ad = ClassAdaptor(cls)
+        _assert_deep_equal(self, ad.counter_dict, counter_dict)
+        out_dict = ad.validate(input_dict) if mode == 'validate' else ad.scale(input_dict)
+        inst = ad.to_instance(input_dict)
+        self.assertIs(type(inst), cls)
+        inst_dict = ad.to_dict(inst)
+        self.assertNotEqual(inst_dict, out_dict)
+        _assert_deep_equal(
+            self,
+            {k: _mod_encrypt.decode(v) for k, v in inst_dict.items()},
+            {k: _mod_encrypt.decode(v) for k, v in out_dict.items()},
+        )
+        return out_dict
+
 
 class _SingleFieldValidatorMixin:
     """Routes single-field validator tests (ValidatorTests & Hypothesis property tests) through ClassAdaptor."""

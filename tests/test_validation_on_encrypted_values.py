@@ -11,66 +11,42 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../'
 
 
 def encode(msg_text):
-    """
-    Encrypts a message using AES ECB mode with right-justified padding and encodes the result in base64.
-
-    Args:
-        msg_text (str): The plaintext message to be encrypted.
-
-    Returns:
-        str: The base64-encoded encrypted message.
-    """
-    secret_key = os.environ.get('secret', 'veryMuchSecret').encode('utf-8')
-    msg_text_bytes = msg_text.rjust(32).encode('utf-8')
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    encrypted_bytes = cipher.encrypt(msg_text_bytes)
-
-    return base64.b64encode(encrypted_bytes).decode('utf-8')
+    """Encrypt plaintext with AES-GCM and return base64 string."""
+    secret_key = base64.b64decode(os.environ['secret'])
+    cipher = AES.new(secret_key, AES.MODE_GCM, nonce=os.urandom(12))
+    ciphertext, tag = cipher.encrypt_and_digest(msg_text.encode('utf-8'))
+    return base64.b64encode(cipher.nonce + tag + ciphertext).decode('utf-8')
 
 
 def decode(encoded):
-    """
-    Decrypts a base64-encoded message encrypted using AES ECB mode and removes leading spaces.
-
-    Args:
-        encoded (str): The base64-encoded encrypted message.
-
-    Returns:
-        str: The decrypted message with leading spaces removed.
-    """
-    secret_key = os.environ.get('secret', 'veryMuchSecret').encode('utf-8')
-
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    encrypted_bytes = base64.b64decode(encoded)
-    decrypted_bytes = cipher.decrypt(encrypted_bytes)
-    decrypted_text = decrypted_bytes.decode('utf-8')
-
-    return decrypted_text.lstrip()
+    """Verify and decrypt base64 AES-GCM ciphertext."""
+    secret_key = base64.b64decode(os.environ['secret'])
+    raw = base64.b64decode(encoded)
+    cipher = AES.new(secret_key, AES.MODE_GCM, nonce=raw[:12])
+    return cipher.decrypt_and_verify(raw[28:], raw[12:28]).decode('utf-8')
 
 
 import maat  # noqa:E402
-os.environ['secret'] = 'super super secret key'.rjust(32)
+os.environ['secret'] = base64.b64encode(os.urandom(32)).decode('utf-8')
 maat.registered_transformation['encode'] = encode
 maat.registered_transformation['decode'] = decode
 
 
 class TestEncryptDecrypt(unittest.TestCase):
-    """For eu compliance reasons data user data is stored encrypted in
-    the database. Following examples take the stated above as true.
-    Don't use the encryption that is used in this example in production."""
+    """For EU compliance reasons user data is stored encrypted in
+    the database. Following examples take the stated above as true."""
+
     def setUp(self):
+        os.environ['secret'] = base64.b64encode(os.urandom(32)).decode('utf-8')
+        maat.registered_transformation['encode'] = encode
+        maat.registered_transformation['decode'] = decode
         self.expected = {
             'name': 'John Doe',
             'address': 'John Doe Street',
         }
 
-        self.expected_encoded = {
-            'name': 'LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=',
-            'address': 'LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=',
-        }
-
     def test_validate_and_transform_incoming_data(self):
-        """This test takes data, validates and then encrypt"""
+        """This test takes data, validates and then encrypts."""
         test_input = {
             'name': 'John Doe',
             'address': 'John Doe Street',
@@ -84,17 +60,16 @@ class TestEncryptDecrypt(unittest.TestCase):
             },
         }
         validated_items = maat.scale(test_input, counter_dict)
-        difference = ddiff(validated_items, self.expected_encoded)
+        self.assertNotEqual(validated_items['name'], self.expected['name'])
+        self.assertNotEqual(validated_items['address'], self.expected['address'])
 
-        # if the differ finds no difference a empty dictionary is returned
+        decrypted_items = {k: decode(v) for k, v in validated_items.items()}
+        difference = ddiff(decrypted_items, self.expected)
         self.assertEqual(difference, {})
 
     def test_decrypt_validate_and_encrypt(self):
-        """This test takes encrypted data, validates and then encrypt"""
-        test_input = {
-            'name': 'LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=',
-            'address': 'LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=',
-        }
+        """This test takes encrypted data, validates and then re-encrypts with a fresh nonce."""
+        test_input = {k: encode(v) for k, v in self.expected.items()}
 
         counter_dict = {
             'name': {
@@ -107,18 +82,17 @@ class TestEncryptDecrypt(unittest.TestCase):
             },
         }
         validated_items = maat.scale(test_input, counter_dict)
-        difference = ddiff(validated_items, self.expected_encoded)
+        self.assertNotEqual(validated_items['name'], test_input['name'])
+        self.assertNotEqual(validated_items['address'], test_input['address'])
 
-        # if the differ finds no difference a empty dictionary is returned
+        decrypted_items = {k: decode(v) for k, v in validated_items.items()}
+        difference = ddiff(decrypted_items, self.expected)
         self.assertEqual(difference, {})
 
     def test_decrypt_validate_and_encrypt_fail_on_name(self):
         """This test takes encrypted data, validates and before
-        encypting fails because the value of name is not valid"""
-        test_input = {
-            'name': 'LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=',
-            'address': 'LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=',
-        }
+        encrypting fails because the value of name is not valid."""
+        test_input = {k: encode(v) for k, v in self.expected.items()}
 
         counter_dict = {
             'name': {
@@ -133,6 +107,27 @@ class TestEncryptDecrypt(unittest.TestCase):
 
         err_msg = 'key: "name" contains invalid item "John Doe": does not adhere to regex rules Jane'
         with self.assertRaisesRegex(maat.Invalid, err_msg):
+            _ = maat.scale(test_input, counter_dict)
+
+    def test_tampered_ciphertext_fails_authentication(self):
+        """Tampering with AES-GCM ciphertext fails authentication before validation."""
+        test_input = {k: encode(v) for k, v in self.expected.items()}
+        raw = bytearray(base64.b64decode(test_input['name']))
+        raw[-1] ^= 0x01
+        test_input['name'] = base64.b64encode(bytes(raw)).decode('utf-8')
+
+        counter_dict = {
+            'name': {
+                'type': 'str', 'regex': 'John Doe',
+                'pre_transform': 'decode', 'transform': 'encode'
+            },
+            'address': {
+                'type': 'str', 'regex': 'John Doe Street',
+                'pre_transform': 'decode', 'transform': 'encode'
+            },
+        }
+
+        with self.assertRaises(ValueError):
             _ = maat.scale(test_input, counter_dict)
 
 
