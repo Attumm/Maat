@@ -693,68 +693,74 @@ class TestReadmeExamples(unittest.TestCase):
                 raise Invalid(f'key: "{key}" contains invalid item "{val}": not a bool')
             return val
 
+        orig_dt = types['datetime']
+        orig_bool = types['bool']
         types['custom_datetime'] = datetime_parse
         types['datetime'] = datetime_parse
         types['bool'] = strict_bool
+        try:
+            dict_schema = {
+                'created': {'type': 'custom_datetime'},
+                'release_date': {'type': 'custom_datetime', 'formats': '%Y-%m-%d'},
+                'published': {'type': 'bool'},
+            }
 
-        dict_schema = {
-            'created': {'type': 'custom_datetime'},
-            'release_date': {'type': 'custom_datetime', 'formats': '%Y-%m-%d'},
-            'published': {'type': 'bool'},
-        }
-
-        validated = validate(
-            {
-                'created': '2022-01-28T15:01:46.0000',
-                'release_date': '2026-12-25',
-                'published': True,
-            },
-            dict_schema,
-        )
-        self.assertEqual(
-            validated,
-            {
-                'created': datetime(2022, 1, 28, 15, 1, 46),
-                'release_date': datetime(2026, 12, 25, 0, 0),
-                'published': True,
-            },
-        )
-
-        with self.assertRaisesRegex(Invalid, 'unable to convert from type'):
-            validate(
-                {'created': 'not-a-date', 'release_date': '2026-12-25', 'published': True},
+            validated = validate(
+                {
+                    'created': '2022-01-28T15:01:46.0000',
+                    'release_date': '2026-12-25',
+                    'published': True,
+                },
                 dict_schema,
             )
-
-        with self.assertRaisesRegex(Invalid, 'not a bool'):
-            validate(
-                {'created': '2022-01-28T15:01:46.0000', 'release_date': '2026-12-25', 'published': 1},
-                dict_schema,
+            self.assertEqual(
+                validated,
+                {
+                    'created': datetime(2022, 1, 28, 15, 1, 46),
+                    'release_date': datetime(2026, 12, 25, 0, 0),
+                    'published': True,
+                },
             )
 
-        class ReleaseEvent:
-            title: str = {'min_length': 1}
-            published: bool = True
-            created: datetime
-            release_date: 'custom_datetime' = {'formats': '%Y-%m-%d'}  # noqa: E0602,F821
+            with self.assertRaisesRegex(Invalid, 'unable to convert from type'):
+                validate(
+                    {'created': 'not-a-date', 'release_date': '2026-12-25', 'published': True},
+                    dict_schema,
+                )
 
-        event_adaptor = ClassAdaptor(ReleaseEvent)
-        event = event_adaptor.to_instance({
-            'title': 'Maat 3',
-            'created': '2022-01-28T15:01:46.0000',
-            'release_date': '2026-12-25',
-        })
-        self.assertIs(event.published, True)
-        self.assertEqual(event.created, datetime(2022, 1, 28, 15, 1, 46))
-        self.assertEqual(event.release_date, datetime(2026, 12, 25, 0, 0))
+            with self.assertRaisesRegex(Invalid, 'not a bool'):
+                validate(
+                    {'created': '2022-01-28T15:01:46.0000', 'release_date': '2026-12-25', 'published': 1},
+                    dict_schema,
+                )
 
-        with self.assertRaisesRegex(Invalid, 'not a bool'):
-            event_adaptor.validate({
+            class ReleaseEvent:
+                title: str = {'min_length': 1}
+                published: bool = True
+                created: datetime
+                release_date: 'custom_datetime' = {'formats': '%Y-%m-%d'}  # noqa: E0602,F821
+
+            event_adaptor = ClassAdaptor(ReleaseEvent)
+            event = event_adaptor.to_instance({
                 'title': 'Maat 3',
-                'published': 1,
                 'created': '2022-01-28T15:01:46.0000',
                 'release_date': '2026-12-25',
             })
+            self.assertIs(event.published, True)
+            self.assertEqual(event.created, datetime(2022, 1, 28, 15, 1, 46))
+            self.assertEqual(event.release_date, datetime(2026, 12, 25, 0, 0))
+
+            with self.assertRaisesRegex(Invalid, 'not a bool'):
+                event_adaptor.validate({
+                    'title': 'Maat 3',
+                    'published': 1,
+                    'created': '2022-01-28T15:01:46.0000',
+                    'release_date': '2026-12-25',
+                })
+        finally:
+            types['datetime'] = orig_dt
+            types['bool'] = orig_bool
+            types.pop('custom_datetime', None)
 
     def test_section_9_secure_validation_on_encrypted_data(self):
         with open(README_PATH, 'r', encoding='utf-8') as fh:
