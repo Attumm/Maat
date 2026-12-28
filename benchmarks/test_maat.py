@@ -1,11 +1,18 @@
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Annotated, Dict, List, Optional, Type, Union
 
-from maat import validate
-from maat import Invalid, types
-from maat import version
-
-from typing import Dict, Optional, Type, Union
+from maat import (
+    BaseModel as MaatBaseModel,
+    ClassAdaptor,
+    ConfigDict,
+    Field,
+    Invalid,
+    ValidationError as MaatValidationError,
+    types,
+    validate,
+    version,
+)
 
 
 date_expr = r'(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})'
@@ -22,33 +29,6 @@ datetime_re = re.compile(f'{date_expr}[T ]{time_expr}')
 EPOCH = datetime(1970, 1, 1)
 MS_WATERSHED = int(2e10)
 MAX_NUMBER = int(3e20)
-
-
-# Custom datetime parser, Maat currently doesn't have datetime parsing.
-# Scrapped this version in favor of rebuilding pydantic version for equality.
-# As requested in https://github.com/samuelcolvin/pydantic/pull/1568
-# def datetime_parse(val, key, formats, *args, **kwargs):
-#     """ uses to parse 'formats': '%Y-%m-%dT%H:%M:%S'"""
-#     try:
-#         return datetime.strptime(val, formats)
-#     except Exception as e:
-#         raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
-
-
-def validate_exactly_like_pydantic(val, key, formats, *args, **kwargs):
-    try:
-        return datetime.fromisoformat(val)
-    except ValueError:
-        pass
-    if val.endswith('Z'):
-        try:
-            return datetime.fromisoformat(val[:-1])
-        except ValueError:
-            raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
-    try:
-        return -62135492638.0 <= float(val) <= 253402318800.0
-    except ValueError:
-        raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
 
 
 def get_numeric(value, native_expected_type):
@@ -90,37 +70,66 @@ def from_unix_seconds(seconds: Union[int, float]) -> datetime:
     return dt.replace(tzinfo=timezone.utc)
 
 
-def datetime_parse(val, key, *args, **kwargs):
-    if isinstance(val, datetime):
-        return val
+def _make_datetime_parse(exc_cls):
+    def _parse(val, key, *args, **kwargs):
+        if isinstance(val, datetime):
+            return val
 
-    number = get_numeric(val, 'datetime')
-    if number is not None:
-        return from_unix_seconds(number)
+        number = get_numeric(val, 'datetime')
+        if number is not None:
+            return from_unix_seconds(number)
 
-    if isinstance(val, bytes):
-        val = val.decode()
+        if isinstance(val, bytes):
+            val = val.decode()
 
-    match = datetime_re.match(val)  # type: ignore
-    if match is None:
-        raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
+        match = datetime_re.match(val)  # type: ignore
+        if match is None:
+            raise exc_cls(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
 
-    kw = match.groupdict()
-    if kw['microsecond']:
-        kw['microsecond'] = kw['microsecond'].ljust(6, '0')
+        kw = match.groupdict()
+        if kw['microsecond']:
+            kw['microsecond'] = kw['microsecond'].ljust(6, '0')
 
-    tzinfo = _parse_timezone(kw.pop('tzinfo'), Invalid)
-    kw_: Dict[str, Union[None, int, timezone]] = {k: int(v) for k, v in kw.items() if v is not None}
-    kw_['tzinfo'] = tzinfo
+        tzinfo = _parse_timezone(kw.pop('tzinfo'), exc_cls)
+        kw_: Dict[str, Union[None, int, timezone]] = {k: int(v) for k, v in kw.items() if v is not None}
+        kw_['tzinfo'] = tzinfo
 
-    try:
-        return datetime(**kw_)  # type: ignore
-    except ValueError:
-        raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
+        try:
+            return datetime(**kw_)  # type: ignore
+        except ValueError:
+            raise exc_cls(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type')
+
+    return _parse
 
 
-# Extending Maat with datetime_parse from Pydantic
+datetime_parse = _make_datetime_parse(Invalid)
+datetime_parse.takes_item = True
 types['datetime'] = datetime_parse
+
+
+def _maat_schema():
+    return {
+        'id': {'type': 'int'},
+        'client_name': {'type': 'str', 'max_length': 255},
+        'sort_index': {'type': 'float'},
+        'client_phone': {'type': 'str', 'max_length': 255, 'optional': True, 'nullable': True},
+        'location': {'type': 'dict', 'nested': {
+            'latitude': {'type': 'float'},
+            'longitude': {'type': 'float'},
+        }},
+        'contractor': {'type': 'int', 'cast': True, 'min_amount': 1},
+        'upstream_http_referrer': {'type': 'str', 'max_length': 1023, 'optional': True, 'nullable': True},
+        'grecaptcha_response': {'type': 'str', 'min_length': 20, 'max_length': 1000},
+        'last_updated': {'type': 'datetime'},
+        'skills': {'type': 'list_dicts', 'nested': {
+            'subject': {'type': 'str'},
+            'subject_id': {'type': 'int'},
+            'category': {'type': 'str'},
+            'qual_level': {'type': 'str'},
+            'qual_level_id': {'type': 'int'},
+            'qual_level_ranking': {'type': 'float', 'default': 0},
+        }},
+    }
 
 
 class TestMaat:
@@ -128,33 +137,91 @@ class TestMaat:
     version = version
 
     def __init__(self, allow_extra):
-        self.schema = {
-            'id': {'type': 'int'},
-            'client_name': {'type': 'str', 'max_length': 255},
-            'sort_index': {'type': 'float'},
-            'client_phone': {'type': 'str', 'max_length': 255, 'optional': True, 'nullable': True},
-            'location': {'type': 'dict', 'nested': {
-                'latitude': {'type': 'float'},
-                'longitude': {'type': 'float'},
-                }
-            },
-            'contractor':  {'type': 'int', 'cast': True, 'min_amount': 1},
-            'upstream_http_referrer': {'type': 'str', 'max_length': 1023, 'optional': True, 'nullable': True},
-            'grecaptcha_response': {'type': 'str', 'min_length': 20, 'max_length': 1000},
-            'last_updated': {'type': 'datetime'},
-            'skills': {'type': 'list_dicts', 'nested': {
-                'subject': {'type': 'str'},
-                'subject_id': {'type': 'int'},
-                'category': {'type': 'str'},
-                'qual_level': {'type': 'str'},
-                'qual_level_id': {'type': 'int'},
-                'qual_level_ranking': {'type': 'float', 'default': 0},
-                }
-            }
-        }
+        self.schema = _maat_schema()
 
     def validate(self, data):
         try:
             return True, validate(data, self.schema)
         except Invalid as e:
             return False, str(e)
+
+
+class TestMaatClasses:
+    package = 'maat (classes)'
+    version = version
+
+    def __init__(self, allow_extra):
+        class Location:
+            latitude: float
+            longitude: float
+
+        class Skill:
+            subject: str
+            subject_id: int
+            category: str
+            qual_level: str
+            qual_level_id: int
+            qual_level_ranking: float = 0
+
+        class Model:
+            id: int
+            client_name: str = {'max_length': 255}
+            sort_index: float
+            client_phone: Optional[str] = {'max_length': 255, 'optional': True}
+            location: Location
+            contractor: int = {'cast': True, 'min_amount': 1}
+            upstream_http_referrer: Optional[str] = {'max_length': 1023, 'optional': True}
+            grecaptcha_response: str = {'min_length': 20, 'max_length': 1000}
+            last_updated: 'datetime'
+            skills: List[Skill]
+
+        self._types = (Model, Location, Skill)
+        self.adaptor = ClassAdaptor(Model)
+
+    def validate(self, data):
+        try:
+            return True, self.adaptor.to_instance(data)
+        except Invalid as e:
+            return False, str(e)
+
+
+class TestMaatPydantic:
+    package = 'maat (pydantic)'
+    version = version
+
+    def __init__(self, allow_extra):
+        class Location(MaatBaseModel):
+            latitude: Optional[float] = None
+            longitude: Optional[float] = None
+
+        class Skill(MaatBaseModel):
+            subject: str
+            subject_id: int
+            category: str
+            qual_level: str
+            qual_level_id: int
+            qual_level_ranking: float = 0
+
+        class Model(MaatBaseModel):
+            model_config = ConfigDict(extra='allow' if allow_extra else 'forbid')
+            id: int
+            client_name: Annotated[str, Field(max_length=255)]
+            sort_index: float
+            client_phone: Optional[Annotated[str, Field(max_length=255)]] = None
+            location: Optional[Location] = None
+            contractor: Optional[Annotated[int, Field(gt=0)]] = None
+            upstream_http_referrer: Optional[Annotated[str, Field(max_length=1023)]] = None
+            grecaptcha_response: Annotated[str, Field(min_length=20, max_length=1000)]
+            last_updated: Optional[datetime] = None
+            skills: List[Skill] = []
+
+        self.model = Model
+
+    def validate(self, data):
+        try:
+            return True, self.model.model_validate(data)
+        except MaatValidationError as e:
+            return False, e.errors()
+
+    def to_json(self, model):
+        return model.model_dump_json()

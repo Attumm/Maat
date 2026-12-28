@@ -1,7 +1,10 @@
 from datetime import datetime
 from typing import List
 
-from pydantic import VERSION, BaseModel, Extra, PositiveInt, ValidationError, constr
+try:
+    from pydantic.v1 import VERSION, BaseModel, Extra, PositiveInt, ValidationError, constr
+except ImportError:
+    from pydantic import VERSION, BaseModel, Extra, PositiveInt, ValidationError, constr
 
 
 class TestPydantic:

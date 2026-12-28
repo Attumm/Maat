@@ -6,6 +6,14 @@ import cattr
 from dateutil.parser import parse
 
 
+_CATTR_EXC = (ValueError, TypeError, KeyError)
+try:
+    from cattrs.errors import BaseValidationError
+    _CATTR_EXC = (*_CATTR_EXC, BaseValidationError)
+except ImportError:
+    pass
+
+
 class TestCAttrs:
     package = 'attrs + cattrs'
     version = attr.__version__
@@ -95,5 +103,5 @@ class TestCAttrs:
     def validate(self, data):
         try:
             return True, cattr.structure(data, self.model)
-        except (ValueError, TypeError, KeyError) as e:
+        except _CATTR_EXC as e:
             return False, str(e)

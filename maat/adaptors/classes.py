@@ -119,12 +119,16 @@ def _is_valid_schema_type(tp):
     )
 
 
+def _has_instance_dict(cls):
+    return any('__dict__' in b.__dict__ for b in cls.__mro__ if b is not object)
+
+
 def _is_nested_class(tp):
     return (
         _is_valid_schema_type(tp)
         and tp not in _TYPE_NAMES
         and tp.__name__ not in _maat_types
-        and (tp.__dictoffset__ != 0 or dataclasses.is_dataclass(tp))
+        and (_has_instance_dict(tp) or dataclasses.is_dataclass(tp))
     )
 
 
@@ -282,7 +286,7 @@ def _parse_dc_field(dc_field):
     cdict = None
     if dc_field.metadata:
         maat_meta = dc_field.metadata.get('maat')
-        cdict = dict(maat_meta) if isinstance(maat_meta, dict) else dict(dc_field.metadata)
+        cdict = (dict(maat_meta) or None) if isinstance(maat_meta, dict) else dict(dc_field.metadata)
     has_def, def_val = False, None
     if dc_field.default is not dataclasses.MISSING:
         has_def, def_val = True, _copy_tree(dc_field.default)
@@ -386,7 +390,7 @@ def _peek_mro_fields(cls, frames_box):
 
 
 def _check_descriptor_conflicts(cls, field_names):
-    is_slotted_dc = cls.__dictoffset__ == 0 and dataclasses.is_dataclass(cls)
+    is_slotted_dc = not _has_instance_dict(cls) and dataclasses.is_dataclass(cls)
     for base in cls.__mro__:
         if base is object:
             continue
@@ -418,7 +422,7 @@ def _commit_base(base, base_to_cache, declared_names):
 def _parse_class_node(cls, frames_box, visiting, adaptors, stack):
     if not _is_valid_schema_type(cls):
         raise TypeError(f'Expected a plain Python class, got {cls!r}')
-    if cls.__dictoffset__ == 0 and not dataclasses.is_dataclass(cls):
+    if not _has_instance_dict(cls) and not dataclasses.is_dataclass(cls):
         raise TypeError(f'{cls.__name__} defines __slots__ without __dict__ and cannot be hydrated via __dict__')
     visiting.add(cls)
     stack.append((cls, True))
@@ -478,7 +482,7 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
         counter_dict[name] = spec
 
     target._cls_ref = weakref.ref(cls)
-    target._is_slotted = cls.__dictoffset__ == 0
+    target._is_slotted = not _has_instance_dict(cls)
     target.counter_dict = counter_dict
     target._nested = tuple(nested)
     target._mutable_defaults = tuple(mut_defaults)
@@ -517,24 +521,25 @@ def _detach_mutable_defaults(adaptor, root_dict):
     return root_dict
 
 
-def _wrap_dict(sub, d, stack):
+def _wrap_dict(sub_cls, sub_slotted, sub_nested, d, stack):
     if not isinstance(d, dict):
         return d
-    if sub._nested:
-        stack.append((sub._nested, d))
-    return _bind_instance_data(sub.cls, sub._is_slotted, d)
+    if sub_nested:
+        stack.append((sub_nested, d))
+    return _bind_instance_data(sub_cls, sub_slotted, d)
 
 
 def _hydrate_field(cur, key, kind, sub, stack):
     val = cur.get(key)
     if val is None:
         return
+    sub_cls, sub_slotted, sub_nested = sub._cls_ref(), sub._is_slotted, sub._nested
     if kind == 'single':
-        cur[key] = _wrap_dict(sub, val, stack)
+        cur[key] = _wrap_dict(sub_cls, sub_slotted, sub_nested, val, stack)
     elif kind == 'list' and isinstance(val, list):
-        cur[key] = [_wrap_dict(sub, item, stack) for item in val]
+        cur[key] = [_wrap_dict(sub_cls, sub_slotted, sub_nested, item, stack) for item in val]
     elif kind == 'aso' and isinstance(val, dict):
-        cur[key] = {k: _wrap_dict(sub, v, stack) for k, v in val.items()}
+        cur[key] = {k: _wrap_dict(sub_cls, sub_slotted, sub_nested, v, stack) for k, v in val.items()}
 
 
 def _unwrap_dict(v, sub_nested, stack):
@@ -602,16 +607,22 @@ class ClassAdaptor(Generic[T]):
         frames_box = []
         return _build_adaptor_graph(adaptor_cls, cls, frames_box)
 
-    @property
-    def cls(self) -> Type[T]:
-        return self._cls_ref()  # type: ignore[return-value]
+    cls = property(lambda s: s._cls_ref())  # type: ignore[assignment]
 
-    def validate(self, data: Any) -> Dict[str, Any]:
-        out = _validate(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    def validate(self, data: Any, handle_all_errors: bool = False) -> Dict[str, Any]:
+        out = _validate(
+            data if type(data) is dict else self.to_dict(data),
+            self.counter_dict,
+            handle_all_errors=handle_all_errors,
+        )
         return _detach_mutable_defaults(self, out) if self._has_mutable_defaults else out
 
-    def scale(self, data: Any) -> Dict[str, Any]:
-        out = _scale(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    def scale(self, data: Any, handle_all_errors: bool = False) -> Dict[str, Any]:
+        out = _scale(
+            data if type(data) is dict else self.to_dict(data),
+            self.counter_dict,
+            handle_all_errors=handle_all_errors,
+        )
         return _detach_mutable_defaults(self, out) if self._has_mutable_defaults else out
 
     def _hydrate(self, validated: Dict[str, Any]) -> T:
@@ -621,10 +632,14 @@ class ClassAdaptor(Generic[T]):
                 nested_specs, cur = stack.pop()
                 for key, kind, sub in nested_specs:
                     _hydrate_field(cur, key, kind, sub, stack)
-        return _bind_instance_data(self.cls, self._is_slotted, validated)
+        return _bind_instance_data(self._cls_ref(), self._is_slotted, validated)
 
-    def to_instance(self, data: Any) -> T:
-        out = self._runner(data if type(data) is dict else self.to_dict(data), self.counter_dict)
+    def to_instance(self, data: Any, handle_all_errors: bool = False) -> T:
+        out = self._runner(
+            data if type(data) is dict else self.to_dict(data),
+            self.counter_dict,
+            handle_all_errors=handle_all_errors,
+        )
         if self._has_mutable_defaults:
             _detach_mutable_defaults(self, out)
         return self._hydrate(out)
@@ -661,16 +676,16 @@ def compile_class(cls: Type[Any]) -> Dict[str, Any]:
     return _copy_tree(_get_adaptor(cls).counter_dict, materialize=True)
 
 
-def validate_class(data: Any, cls: Type[Any]) -> Dict[str, Any]:
-    return _get_adaptor(cls).validate(data)
+def validate_class(data: Any, cls: Type[Any], handle_all_errors: bool = False) -> Dict[str, Any]:
+    return _get_adaptor(cls).validate(data, handle_all_errors=handle_all_errors)
 
 
-def scale_class(data: Any, cls: Type[Any]) -> Dict[str, Any]:
-    return _get_adaptor(cls).scale(data)
+def scale_class(data: Any, cls: Type[Any], handle_all_errors: bool = False) -> Dict[str, Any]:
+    return _get_adaptor(cls).scale(data, handle_all_errors=handle_all_errors)
 
 
-def to_instance(data: Any, cls: Type[T]) -> T:
-    return _get_adaptor(cls).to_instance(data)
+def to_instance(data: Any, cls: Type[T], handle_all_errors: bool = False) -> T:
+    return _get_adaptor(cls).to_instance(data, handle_all_errors=handle_all_errors)
 
 
 def to_dict(obj: Any, cls: Optional[Type[Any]] = None) -> Dict[str, Any]:

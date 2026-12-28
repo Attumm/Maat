@@ -4,20 +4,21 @@
 [![Downloads](https://static.pepy.tech/badge/maat/month)](https://pepy.tech/project/maat)
 [![codecov](https://codecov.io/gh/Attumm/Maat/graph/badge.svg?token=CORUIP41EU)](https://codecov.io/gh/Attumm/Maat)
 
-Maat is an extensible transformation and validation library for Python, designed with simplicity and readability in mind, capable of handling corner cases, deeply nested data, plain Python classes, and encrypted data with remarkable speed. The project is named after the ancient Egyptian goddess [Maat](https://en.wikipedia.org/wiki/Maat), who weighed the heart on a feather scale in the *Book of the Dead*.
+Maat is an extensible validation and transformation library for Python, built around simplicity, readability, and zero runtime dependencies. It handles nested dictionaries, plain Python classes, dataclasses, Pydantic-style models, and encrypted payloads in pure Python. The project is named after the ancient Egyptian goddess [Maat](https://en.wikipedia.org/wiki/Maat), who weighed the heart on a feather scale in the *Book of the Dead*.
 
-Like Maat's scale, the library weighs an input dictionary against a counter-dictionary validation schema (`counter_dict`) to produce a new validated and optionally transformed dictionary, or hydrates plain Python classes and dataclasses directly with zero external runtime dependencies.
+Like Maat's scale, the library weighs an input dictionary against a counter-dictionary validation schema (`counter_dict`) to produce a new validated and optionally transformed dictionary, or hydrates Python classes and models directly using only the Python standard library.
 
-Maat runs pure-stdlib `dict -> dict` validation in roughly 6 microseconds with zero object allocation, or compiles plain Python classes and `@dataclass` types (`frozen=True`, `slots=True`, `typing.Annotated`) once into a `WeakKeyDictionary` cache for direct `__dict__` and slot hydration without `BaseModel` inheritance or metaclasses. With a 215-line core, PEP 561 `py.typed` metadata, and zero runtime or C/Rust binary wheel dependencies, it installs cleanly in any sandbox, container, WASM, or serverless runtime and uses only native Python syntax that AI agents and engineers write without framework DSL drift.
+**Quick Links:** [Option 1: Dictionary Schemas](#option-1-dictionary-schemas) · [Option 2: Plain Classes and Dataclasses](#option-2-plain-classes-and-dataclasses) · [Option 3: Pydantic-Compatible `BaseModel`](#option-3-pydantic-compatible-basemodel) · [Built-in Types](#2-built-in-types-and-constraints-reference) · [Field Control](#3-field-control-default-optional-nullable-skip_failed-empty_list) · [Nesting](#4-nesting-and-collection-shapes) · [Transformations (`scale`)](#5-transformations-and-serialization-scale) · [`@protected`](#6-function-argument-protection-protected) · [Custom Types](#8-extending-maat-with-custom-validation-types-maattypes) · [Encrypted Data](#9-secure-validation-on-encrypted-data) · [Benchmarks](#benchmark)
 
 ## Key Features
 
-* **Simplicity and Readability:** Validation schemas mirror the exact shape of the dictionaries they validate, making schemas intuitive to write, review, and maintain.
-* **Zero-Inheritance Classes and Dataclasses:** Define schemas with plain Python classes or any `@dataclass` (`validate_class`, `to_instance`, `to_dict`, `ClassAdapter`) using either PEP 593 `Annotated[int, {'min_amount': 1}]`, `field(default_factory=...)`, or `number: int = {'min_amount': 1}` — no `BaseModel` inheritance, no metaclasses, and optional zero-allocation `dict -> dict` validation.
-* **Encryption and Decryption Workflows:** Validate encrypted payloads in flight (`pre_transform` -> validate -> `transform`) so sensitive fields remain encrypted at rest and after validation.
-* **Deep Nesting:** Nested dicts, typed lists, lists of dicts, and associative maps are first-class citizens up to Python's recursion limit.
-* **Zero Dependencies:** Core Maat uses only the Python standard library (`test-requirements.txt` is used exclusively for the test suite).
-* **Top-Tier Performance:** Ranked fastest among popular Python validation libraries in Pydantic's open-source benchmark suite.
+* **Three Ways to Define Schemas:** Validate with plain Python dictionary schemas, zero-inheritance Python classes and `@dataclass` types, or a drop-in Pydantic-compatible `BaseModel` adapter.
+* **Simplicity and Readability:** Validation schemas mirror the exact shape of the data they validate, making rules straightforward to write, review, and maintain.
+* **Zero-Inheritance Classes and Dataclasses:** Define schemas with plain Python classes or any `@dataclass` (`validate_class`, `to_instance`, `to_dict`, `ClassAdapter`) using `Annotated[int, {'min_amount': 1}]`, `field(default_factory=...)`, or `number: int = {'min_amount': 1}`, with no base-class inheritance or metaclasses.
+* **Drop-in Pydantic v2 Interface:** Use `BaseModel`, `Field`, `ConfigDict`, `TypeAdapter`, `ValidationError`, and `model_tool_schema()` for FastAPI routes, serverless functions, and JSON or tool-calling schemas without binary wheel dependencies.
+* **Encrypted Data Validation:** Validate encrypted fields in flight (`pre_transform` -> validate -> `transform`) so sensitive data stays encrypted before and after validation.
+* **Zero Runtime Dependencies:** Uses only the Python standard library with PEP 561 `py.typed` metadata (`test-requirements.txt` is only for running the test suite).
+* **Fast Pure-Python Engine:** Fastest pure-Python validation library in Pydantic's open-source benchmark suite (`5.0μs`, within `1.2x` of Rust-backed Pydantic v2).
 
 ---
 
@@ -29,14 +30,19 @@ pip install maat
 
 ---
 
-## Choose Your Style: Dictionary Schemas or Plain Python Classes
+## Choose How You Want to Use Maat
 
-Maat gives you two interchangeable ways to define schemas over the exact same validation engine — pick whichever fits your project (or mix both):
+Maat provides three ways to define schemas on top of the same validation engine. Pick the one that fits your codebase, or mix them in the same project:
 
-* **[Dictionary Schemas (`validate` and `scale`)](#1-quickstart-validate-and-fail-fast-invalid)** — Define schemas as plain Python dictionaries matching your data shape directly.
-* **[Plain Classes and Dataclasses (`validate_class`, `to_instance`, `to_dict`)](#7-plain-python-class-and-dataclass-schemas)** — Define schemas with standard Python classes or any `@dataclass` (zero base-class inheritance), compiled once on first use and cached automatically in a `WeakKeyDictionary`.
+| Option | Best For | Entry Points | Guide |
+| --- | --- | --- | --- |
+| **[1. Dictionary Schemas](#option-1-dictionary-schemas)** | Dynamic payloads, config dicts, zero object allocation (`dict -> dict`) | `validate`, `scale` | [Section 1](#1-quickstart-validate-and-fail-fast-invalid) |
+| **[2. Plain Classes and Dataclasses](#option-2-plain-classes-and-dataclasses)** | Domain models using regular Python classes or `@dataclass` (`frozen`, `slots`) with zero base class | `validate_class`, `to_instance`, `to_dict` | [Section 7](#7-plain-python-class-and-dataclass-schemas) |
+| **[3. Pydantic-Compatible `BaseModel`](#option-3-pydantic-compatible-basemodel)** | FastAPI apps, AWS Lambda / Cloud Run startup, JSON Schema and AI tool definitions, `e.errors()` | `BaseModel`, `Field`, `TypeAdapter` | [Section 7.5](#75-pydantic-compatible-adapter-basemodel-field-configdict-typeadapter-ai-tool-schemas-and-fastapi) |
 
-### Style 1: Dictionary Schema ([Full Guide](#1-quickstart-validate-and-fail-fast-invalid))
+### Option 1: Dictionary Schemas
+
+Full guide: [Section 1: Quickstart (`validate` and `Invalid`)](#1-quickstart-validate-and-fail-fast-invalid).
 
 ```python
 from maat import validate
@@ -55,7 +61,9 @@ validated = validate(raw, address_schema)
 assert validated == {"number": 123, "street": "John Doe Street"}
 ```
 
-### Style 2: Plain Class or Dataclass Schema ([Full Guide](#7-plain-python-class-and-dataclass-schemas))
+### Option 2: Plain Classes and Dataclasses
+
+Full guide: [Section 7: Plain Python Class and Dataclass Schemas](#7-plain-python-class-and-dataclass-schemas).
 
 ```python
 from dataclasses import field
@@ -81,11 +89,29 @@ assert address.meta == {}
 assert to_dict(address) == validated
 ```
 
+### Option 3: Pydantic-Compatible BaseModel
+
+Full guide: [Section 7.5: Pydantic-Compatible Adapter](#75-pydantic-compatible-adapter-basemodel-field-configdict-typeadapter-ai-tool-schemas-and-fastapi).
+
+```python
+from maat import BaseModel, Field
+
+
+class AddressModel(BaseModel):
+    number: int = Field(ge=1)
+    street: str = Field(min_length=5, max_length=99)
+
+
+address = AddressModel.model_validate({"number": "123", "street": "John Doe Street"})
+assert address.number == 123
+assert address.model_dump() == {"number": 123, "street": "John Doe Street"}
+```
+
 ---
 
 ## 1. Quickstart (`validate` and Fail-Fast `Invalid`)
 
-`validate(input_dict, counter_dict)` validates an input dictionary against a schema and returns a new validated dictionary. Maat follows a **fail-fast** policy and raises `maat.Invalid` immediately when a value, type, or key is invalid.
+`validate(input_dict, counter_dict)` validates an input dictionary against a schema and returns a new validated dictionary. By default, Maat follows a **fail-fast** policy and raises `maat.Invalid` immediately when a value, type, or key is invalid; pass `handle_all_errors=True` to `validate()` or `scale()` (or call `collect_all_errors()`) when you want every validation error collected in `exc.errors` across a full payload.
 
 ```python
 from maat import Invalid, validate
@@ -213,11 +239,11 @@ assert result["regions"]["nl"]["city"] == "Amsterdam"
 
 Every field in a Maat schema can control missing, `None`, and invalid list elements:
 
-* **`'default': <value>`** — Supplies `<value>` when the key is omitted from the input dictionary.
-* **`'optional': True`** — Allows the key to be omitted without inserting it into the output dictionary.
-* **`'nullable': True`** — Allows an explicitly provided `None` value (`{'field': None}`). Combine `'optional': True` and `'nullable': True` when a field may be either omitted or `None`.
-* **`'skip_failed': True`** — On `'list'` (with `'nested'`) and `'list_dicts'`, silently drops elements that fail nested validation instead of raising `Invalid`.
-* **`'empty_list': <fallback>`** — On `'list'` (with `'nested'`), replaces an empty input list `[]` with `<fallback>` (defaults to `[]`).
+* **`'default': <value>`:** Supplies `<value>` when the key is omitted from the input dictionary.
+* **`'optional': True`:** Allows the key to be omitted without inserting it into the output dictionary.
+* **`'nullable': True`:** Allows an explicitly provided `None` value (`{'field': None}`). Combine `'optional': True` and `'nullable': True` when a field may be either omitted or `None`.
+* **`'skip_failed': True`:** On `'list'` (with `'nested'`) and `'list_dicts'`, silently drops elements that fail nested validation instead of raising `Invalid`.
+* **`'empty_list': <fallback>`:** On `'list'` (with `'nested'`), replaces an empty input list `[]` with `<fallback>` (defaults to `[]`).
 
 ```python
 from maat import validate
@@ -262,12 +288,12 @@ assert "note" not in validated
 
 ## 4. Nesting and Collection Shapes
 
-Maat treats nested data structures as first-class citizens across four composable container shapes:
+Maat supports nested data structures across four composable container shapes:
 
-1. **Nested dictionary (`'type': 'dict'` + `'nested'`)** — Fixed schema for an embedded dictionary.
-2. **Typed scalar list (`'type': 'list'` + `'nested'`)** — Validates every element in a list against a scalar validator spec.
-3. **List of dictionaries (`'type': 'list_dicts'` + `'nested'`)** — Validates each list element against a nested `counter_dict`.
-4. **Associative array (`'type': 'aso_array'` + `'nested'`)** — Validates dynamic dictionary keys (optionally constrained with `key_regex`) whose values all share a nested `counter_dict`.
+1. **Nested dictionary (`'type': 'dict'` + `'nested'`):** Fixed schema for an embedded dictionary.
+2. **Typed scalar list (`'type': 'list'` + `'nested'`):** Validates every element in a list against a scalar validator spec.
+3. **List of dictionaries (`'type': 'list_dicts'` + `'nested'`):** Validates each list element against a nested `counter_dict`.
+4. **Associative array (`'type': 'aso_array'` + `'nested'`):** Validates dynamic dictionary keys (optionally constrained with `key_regex`) whose values all share a nested `counter_dict`.
 
 > **Deep Nesting:** Maat supports nesting up to Python's recursion limit (~1,000 levels by default, adjustable via `sys.setrecursionlimit()`). See [`tests/test_corner_case.py`](https://github.com/Attumm/Maat/blob/main/tests/test_corner_case.py) for 800+ level nesting benchmarks and tests.
 
@@ -332,8 +358,8 @@ assert validated_order == order_input
 
 Maat separates pure validation from transformation so pure validation pays zero transformation overhead:
 
-* **`validate(input_dict, counter_dict)`** — Runs validation only (ignores `pre_transform` and `transform`).
-* **`scale(input_dict, counter_dict)`** — Runs `pre_transform` **before** validating the value, then runs `transform` **after** validation succeeds.
+* **`validate(input_dict, counter_dict)`:** Runs validation only (ignores `pre_transform` and `transform`).
+* **`scale(input_dict, counter_dict)`:** Runs `pre_transform` **before** validating the value, then runs `transform` **after** validation succeeds.
 
 ### Built-in Transformations (`maat.registered_transformation`)
 
@@ -477,16 +503,16 @@ except ValueError as exc:
 
 Maat follows an **`out -> inner -> out`** architecture for class schemas:
 
-1. **Zero Inheritance:** Write 100% plain Python classes (`class Address:`) or **any `@dataclass`** (`@dataclass`, `@dataclass(frozen=True)`, `@dataclass(slots=True)`, `@dataclass(kw_only=True)`) — no `BaseModel` and no metaclasses.
-2. **Both Constraint Syntaxes Supported:** Attach constraints either via PEP 593 `Annotated[int, {'min_amount': 1}]` (100% clean in `mypy`, `pyright`, VS Code, and PyCharm), `dataclasses.field(metadata={...})`, or concise `number: int = {'min_amount': 1}` class attributes — plus `field(default_factory=dict)` / `field(default_factory=list)` on both dataclasses and plain classes.
+1. **Zero Inheritance:** Write plain Python classes (`class Address:`) or **any `@dataclass`** (`@dataclass`, `@dataclass(frozen=True)`, `@dataclass(slots=True)`, `@dataclass(kw_only=True)`), with no `BaseModel` and no metaclasses.
+2. **Both Constraint Syntaxes Supported:** Attach constraints either via PEP 593 `Annotated[int, {'min_amount': 1}]` (compatible with `mypy`, `pyright`, VS Code, and PyCharm), `dataclasses.field(metadata={...})`, or concise `number: int = {'min_amount': 1}` class attributes, plus `field(default_factory=dict)` and `field(default_factory=list)` on both dataclasses and plain classes.
 3. **Zero-Setup Cached API (`WeakKeyDictionary`):**
-   * `validate_class(data, Cls)` and `scale_class(data, Cls)` — compile `Cls` on first call (cached in a `WeakKeyDictionary` for ~25 ns lookups thereafter) and validate `dict -> dict` with **zero object allocation**.
-   * `to_instance(data, Cls)` — hydrates typed `Cls` instances in one line, and `to_dict(instance)` unwraps them back to plain dictionaries automatically.
+   * `validate_class(data, Cls)` and `scale_class(data, Cls)`: compile `Cls` on first call (cached in a `WeakKeyDictionary` for ~25 ns lookups thereafter) and validate `dict -> dict` with **zero object allocation**.
+   * `to_instance(data, Cls)`: hydrates typed `Cls` instances in one line, and `to_dict(instance)` unwraps them back to plain dictionaries automatically.
    * `ClassAdapter(Cls)` (aliased as `ClassAdaptor`) and `compile_class(Cls)` (which returns a defensive deep copy of the compiled `counter_dict`) are also available when you want an explicit adapter object or raw schema dict.
 
 ### 7.1 Plain Classes with `validate_class`, `to_instance`, and `to_dict`
 
-No `ClassAdapter(...)` setup variable is required — `User` is compiled on first call and cached automatically. Standard annotations (`int`, `str`, `float`, `UUID`, `Optional[T]`, `List[T]`, `List[NestedClass]`, `Dict[str, NestedClass]`, `dict`, and `ClassVar`) work alongside methods, `@property`, and foreign DTO objects:
+No `ClassAdapter(...)` setup variable is required: `User` is compiled on first call and cached automatically. Standard annotations (`int`, `str`, `float`, `UUID`, `Optional[T]`, `List[T]`, `List[NestedClass]`, `Dict[str, NestedClass]`, `dict`, and `ClassVar`) work alongside methods, `@property`, and foreign DTO objects:
 
 ```python
 from dataclasses import field
@@ -567,7 +593,7 @@ assert "SCHEMA_VERSION" not in compile_class(User)
 
 ### 7.2 Any `@dataclass` (`@dataclass`, `frozen=True`, `slots=True`) with `Annotated`
 
-Zero `maat` imports are needed in your model definitions — 100% clean in `mypy`, `pyright`, VS Code, and PyCharm, with real `__init__`, `__repr__`, and structural `==` equality:
+No `maat` imports are needed in your model definitions. Models work cleanly with `mypy`, `pyright`, VS Code, and PyCharm, keeping standard `__init__`, `__repr__`, and `==` equality:
 
 ```python
 from dataclasses import dataclass, field
@@ -614,7 +640,7 @@ assert to_dict(store) == validate_class(raw_store, StoreLocation)
 
 ### 7.3 Mixing Styles (`Annotated`, `field(metadata=...)`, and `= {...}` Together)
 
-You can mix constraint styles across classes — or even inside the same class:
+You can mix constraint styles across classes, or inside the same class:
 
 ```python
 from dataclasses import dataclass, field
@@ -719,13 +745,67 @@ except Invalid as exc:
 registered_transformation.pop("strip_title", None)
 ```
 
+### 7.5 Pydantic-Compatible Adapter (`BaseModel`, `Field`, `ConfigDict`, `TypeAdapter`, AI Tool Schemas, and FastAPI)
+
+When migrating or integrating with frameworks, AWS Lambda handlers, FastAPI routes, or LLM tool-calling pipelines that expect Pydantic's interface, Maat includes a zero-dependency 1:1 Pydantic-compatible adapter (`BaseModel`, `ConfigDict`, `Field`, `TypeAdapter`, `@field_validator`, `@model_validator`, `@pydantic_model`, and `ValidationError`) backed directly by Maat's engine:
+
+```python
+from typing import Literal
+from maat import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+
+
+class SearchHotelsTool(BaseModel):
+    """Search available hotels for an AI travel assistant."""
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    city: str = Field(min_length=2, max_length=64, description="Target city")
+    guests: int = Field(default=2, gt=0, le=16, description="Number of guests")
+    tier: Literal["budget", "standard", "luxury"] = "standard"
+    verified_only: bool = False
+
+    @field_validator("city")
+    @classmethod
+    def reject_placeholder(cls, v: str) -> str:
+        if v.lower() == "unknown":
+            raise ValueError("city must be known")
+        return v
+
+
+# 1. Lax coercion and default extra='ignore' match Pydantic v2 out of the box
+call = SearchHotelsTool.model_validate_json(
+    '{"city": "  Amsterdam  ", "guests": "3", "verified_only": "true", "extra_env": 1}'
+)
+assert call.city == "Amsterdam"
+assert call.guests == 3
+assert call.verified_only is True
+assert call.model_dump(exclude_unset=True) == {
+    "city": "Amsterdam",
+    "guests": 3,
+    "verified_only": True,
+}
+
+# 2. Generate JSON Schema or strict OpenAI / MCP function-calling tool definitions
+tool_def = SearchHotelsTool.model_tool_schema()
+assert tool_def["type"] == "function"
+assert tool_def["function"]["parameters"]["required"] == ["city"]
+
+# 3. 1:1 Pydantic v2 error codes and nested loc tuples (subclasses maat.Invalid and ValueError)
+try:
+    TypeAdapter(SearchHotelsTool).validate_python({"city": "A", "guests": 0})
+except ValidationError as exc:
+    assert [(e["type"], e["loc"]) for e in exc.errors()] == [
+        ("string_too_short", ("city",)),
+        ("greater_than", ("guests",)),
+    ]
+```
+
 ---
 
 ## 8. Extending Maat with Custom Validation Types (`maat.types`)
 
-Register custom validation functions in `maat.types` to support domain-specific types (such as ISO datetimes, strict booleans, money types, or custom business rules — see [`tests/test_extend_types.py`](https://github.com/Attumm/Maat/blob/main/tests/test_extend_types.py) and [`tests/tests.py`](https://github.com/Attumm/Maat/blob/main/tests/tests.py)).
+Register custom validation functions in `maat.types` to support domain-specific types (such as ISO datetimes, strict booleans, money types, or custom business rules; see [`tests/test_extend_types.py`](https://github.com/Attumm/Maat/blob/main/tests/test_extend_types.py) and [`tests/tests.py`](https://github.com/Attumm/Maat/blob/main/tests/tests.py)).
 
-Any keyword parameters accepted by your validator function (such as `formats` below) automatically become valid schema keys in **both** dictionary `counter_dict` schemas and `ClassAdaptor` plain classes!
+Any keyword parameters accepted by your validator function (such as `formats` below) automatically become valid schema keys in **both** dictionary `counter_dict` schemas and `ClassAdaptor` plain classes.
 
 ```python
 from datetime import datetime
@@ -799,9 +879,7 @@ types.pop("bool", None)
 
 ## 9. Secure Validation on Encrypted Data
 
-Maat supports validating encrypted data **without keeping plaintext in the resulting payload**. By pairing `pre_transform` (decrypt) with `transform` (re-encrypt), Maat decrypts each field momentarily during validation, enforces all validation rules, and immediately re-encrypts valid values — helping maintain data privacy and regulatory compliance (e.g., GDPR).
-
-> **Security Note:** The AES-ECB helper below mirrors [`tests/test_validation_on_encrypted_values.py`](https://github.com/Attumm/Maat/blob/main/tests/test_validation_on_encrypted_values.py) for deterministic demonstration purposes only. Always use authenticated encryption (such as AES-GCM with unique nonces) in production systems.
+Maat supports validating encrypted data **without keeping plaintext in the resulting payload**. By pairing `pre_transform` (decrypt) with `transform` (re-encrypt), Maat decrypts each field momentarily during validation, enforces all validation rules, and immediately re-encrypts valid values, helping maintain data privacy and regulatory compliance (e.g., GDPR).
 
 ```python
 import base64
@@ -812,22 +890,22 @@ from maat import ClassAdaptor, Invalid
 
 
 def encode(msg_text):
-    """Encrypt plaintext with AES-ECB (demo only) and return base64 string."""
-    secret_key = os.environ.get("secret", "veryMuchSecret").encode("utf-8")
-    msg_text_bytes = msg_text.rjust(32).encode("utf-8")
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    return base64.b64encode(cipher.encrypt(msg_text_bytes)).decode("utf-8")
+    """Encrypt plaintext with AES-GCM and return base64 string."""
+    secret_key = base64.b64decode(os.environ["secret"])
+    cipher = AES.new(secret_key, AES.MODE_GCM, nonce=os.urandom(12))
+    ciphertext, tag = cipher.encrypt_and_digest(msg_text.encode("utf-8"))
+    return base64.b64encode(cipher.nonce + tag + ciphertext).decode("utf-8")
 
 
 def decode(encoded):
-    """Decrypt base64 AES-ECB ciphertext (demo only) and strip padding."""
-    secret_key = os.environ.get("secret", "veryMuchSecret").encode("utf-8")
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    decrypted_bytes = cipher.decrypt(base64.b64decode(encoded))
-    return decrypted_bytes.decode("utf-8").lstrip()
+    """Verify and decrypt base64 AES-GCM ciphertext."""
+    secret_key = base64.b64decode(os.environ["secret"])
+    raw = base64.b64decode(encoded)
+    cipher = AES.new(secret_key, AES.MODE_GCM, nonce=raw[:12])
+    return cipher.decrypt_and_verify(raw[28:], raw[12:28]).decode("utf-8")
 
 
-os.environ["secret"] = "super super secret key".rjust(32)
+os.environ["secret"] = base64.b64encode(os.urandom(32)).decode("utf-8")
 maat.registered_transformation["encode"] = encode
 maat.registered_transformation["decode"] = decode
 
@@ -841,10 +919,9 @@ encrypted_record = maat.scale(
     {"name": "John Doe", "address": "John Doe Street"},
     ingest_schema,
 )
-assert encrypted_record == {
-    "name": "LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=",
-    "address": "LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=",
-}
+assert encrypted_record["name"] != "John Doe"
+assert decode(encrypted_record["name"]) == "John Doe"
+assert decode(encrypted_record["address"]) == "John Doe Street"
 
 # 2. Decrypt -> validate -> re-encrypt already-encrypted records via maat.scale()
 encrypted_validation_schema = {
@@ -863,7 +940,9 @@ encrypted_validation_schema = {
 }
 
 revalidated_record = maat.scale(encrypted_record, encrypted_validation_schema)
-assert revalidated_record == encrypted_record
+assert revalidated_record != encrypted_record
+assert decode(revalidated_record["name"]) == "John Doe"
+assert decode(revalidated_record["address"]) == "John Doe Street"
 
 
 # 3. Same decrypt -> validate -> re-encrypt workflow with ClassAdaptor
@@ -874,8 +953,9 @@ class EncryptedCustomer:
 
 customer_adaptor = ClassAdaptor(EncryptedCustomer)
 customer = customer_adaptor.to_instance(encrypted_record)
-assert customer.name == encrypted_record["name"]
-assert customer.address == encrypted_record["address"]
+assert customer.name != encrypted_record["name"]
+assert decode(customer.name) == "John Doe"
+assert decode(customer.address) == "John Doe Street"
 
 # Invalid underlying plaintext inside ciphertext still fails validation before re-encrypting
 strict_jane_schema = {
@@ -897,7 +977,7 @@ except Invalid as exc:
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](https://github.com/Attumm/Maat/blob/main/LICENSE) file for details.
+This project is licensed under the MIT License. See the [LICENSE](https://github.com/Attumm/Maat/blob/main/LICENSE) file for details.
 
 ## Note
 
@@ -905,16 +985,20 @@ This project is being used in production by multiple companies.
 
 ## Benchmark
 
-Benchmark open-sourced from [Pydantic](https://github.com/pydantic/pydantic/tree/7f90b2f342ba338957bb8dfff3ead760edcdd9bf/benchmarks)
+Benchmark open-sourced from [Pydantic](https://github.com/pydantic/pydantic/tree/7f90b2f342ba338957bb8dfff3ead760edcdd9bf/benchmarks). Run on Apple M4 with Python 3.12:
 
 Package | Version | Relative Performance | Mean validation time
 --- | --- | --- | ---
-maat | `3.0.4` |  | 15.8μs
-attrs + cattrs | `21.2.0` | 2.4x slower | 37.6μs
-pydantic | `1.8.2` | 2.5x slower | 39.7μs
-voluptuous | `0.12.1` | 6.2x slower | 98.6μs
-marshmallow | `3.13.0` | 7.2x slower | 114.1μs
-trafaret | `2.1.0` | 7.5x slower | 118.5μs
-schematics | `2.1.1` | 26.6x slower | 420.9μs
-django-rest-framework | `3.12.4` | 30.4x slower | 482.2μs
-cerberus | `1.3.4` | 55.6x slower | 880.2μs
+pydantic2 | `2.14.4` |  | 4.0μs
+maat | `3.2.0` | 1.2x slower | 5.0μs
+maat (classes) | `3.2.0` | 1.4x slower | 5.5μs
+maat (pydantic) | `3.2.0` | 3.5x slower | 14.0μs
+valideer | `0.4.2` | 4.0x slower | 16.2μs
+attrs + cattrs | `26.1.0` | 4.5x slower | 18.3μs
+pydantic | `1.10.27` | 5.3x slower | 21.3μs
+marshmallow | `4.4.0` | 8.8x slower | 35.4μs
+voluptuous | `0.16.0` | 11.0x slower | 44.3μs
+trafaret | `2.1.1` | 11.5x slower | 46.2μs
+schematics | `2.1.1` | 46.3x slower | 186.7μs
+django-rest-framework | `3.18.3` | 46.4x slower | 187.1μs
+cerberus | `1.3.8` | 97.2x slower | 391.8μs
