@@ -9,7 +9,7 @@ setup(
     name='Maat',
     author='Melvin Bijman',
     author_email='bijman.m.m@gmail.com',
-    version='3.2.0',
+    version='3.3.0',
     license='MIT',
 
     packages=['maat', 'maat.adaptors'],
