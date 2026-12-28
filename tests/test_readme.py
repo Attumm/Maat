@@ -757,36 +757,38 @@ class TestReadmeExamples(unittest.TestCase):
             })
 
     def test_section_9_secure_validation_on_encrypted_data(self):
+        with open(README_PATH, 'r', encoding='utf-8') as fh:
+            readme_content = fh.read()
+        self.assertNotIn('MODE_ECB', readme_content)
+        self.assertNotIn('Security Note:', readme_content)
+
         def encode(msg_text):
-            secret_key = os.environ.get('secret', 'veryMuchSecret').encode('utf-8')
-            msg_text_bytes = msg_text.rjust(32).encode('utf-8')
-            cipher = AES.new(secret_key, AES.MODE_ECB)
-            return base64.b64encode(cipher.encrypt(msg_text_bytes)).decode('utf-8')
+            secret_key = base64.b64decode(os.environ['secret'])
+            cipher = AES.new(secret_key, AES.MODE_GCM, nonce=os.urandom(12))
+            ciphertext, tag = cipher.encrypt_and_digest(msg_text.encode('utf-8'))
+            return base64.b64encode(cipher.nonce + tag + ciphertext).decode('utf-8')
 
         def decode(encoded):
-            secret_key = os.environ.get('secret', 'veryMuchSecret').encode('utf-8')
-            cipher = AES.new(secret_key, AES.MODE_ECB)
-            decrypted_bytes = cipher.decrypt(base64.b64decode(encoded))
-            return decrypted_bytes.decode('utf-8').lstrip()
+            secret_key = base64.b64decode(os.environ['secret'])
+            raw = base64.b64decode(encoded)
+            cipher = AES.new(secret_key, AES.MODE_GCM, nonce=raw[:12])
+            return cipher.decrypt_and_verify(raw[28:], raw[12:28]).decode('utf-8')
 
-        os.environ['secret'] = 'super super secret key'.rjust(32)
+        os.environ['secret'] = base64.b64encode(os.urandom(32)).decode('utf-8')
         maat.registered_transformation['encode'] = encode
         maat.registered_transformation['decode'] = decode
 
-        expected_encoded = {
-            'name': 'LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=',
-            'address': 'LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=',
-        }
+        plaintext_record = {'name': 'John Doe', 'address': 'John Doe Street'}
 
         ingest_schema = {
             'name': {'type': 'str', 'regex': 'John Doe', 'transform': 'encode'},
             'address': {'type': 'str', 'regex': 'John Doe Street', 'transform': 'encode'},
         }
-        encrypted_record = maat.scale(
-            {'name': 'John Doe', 'address': 'John Doe Street'},
-            ingest_schema,
-        )
-        self.assertEqual(encrypted_record, expected_encoded)
+        encrypted_record = maat.scale(plaintext_record, ingest_schema)
+        self.assertNotEqual(encrypted_record['name'], 'John Doe')
+        self.assertNotEqual(encrypted_record['address'], 'John Doe Street')
+        self.assertNotEqual(encrypted_record['name'][:20], encrypted_record['address'][:20])
+        self.assertEqual({k: decode(v) for k, v in encrypted_record.items()}, plaintext_record)
 
         encrypted_validation_schema = {
             'name': {
@@ -802,10 +804,9 @@ class TestReadmeExamples(unittest.TestCase):
                 'transform': 'encode',
             },
         }
-        self.assertEqual(
-            maat.scale(encrypted_record, encrypted_validation_schema),
-            expected_encoded,
-        )
+        revalidated_record = maat.scale(encrypted_record, encrypted_validation_schema)
+        self.assertNotEqual(revalidated_record, encrypted_record)
+        self.assertEqual({k: decode(v) for k, v in revalidated_record.items()}, plaintext_record)
 
         class EncryptedCustomer:
             name: str = {'regex': 'John Doe', 'pre_transform': 'decode', 'transform': 'encode'}
@@ -813,9 +814,14 @@ class TestReadmeExamples(unittest.TestCase):
 
         customer_adaptor = ClassAdaptor(EncryptedCustomer)
         customer = customer_adaptor.to_instance(encrypted_record)
-        self.assertEqual(customer.name, expected_encoded['name'])
-        self.assertEqual(customer.address, expected_encoded['address'])
-        self.assertEqual(customer_adaptor.to_dict(customer), expected_encoded)
+        self.assertNotEqual(customer.name, encrypted_record['name'])
+        self.assertNotEqual(customer.address, encrypted_record['address'])
+        self.assertEqual(decode(customer.name), 'John Doe')
+        self.assertEqual(decode(customer.address), 'John Doe Street')
+        self.assertEqual(
+            {k: decode(v) for k, v in customer_adaptor.to_dict(customer).items()},
+            plaintext_record,
+        )
 
         strict_jane_schema = {
             **encrypted_validation_schema,
