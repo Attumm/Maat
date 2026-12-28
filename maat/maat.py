@@ -35,7 +35,7 @@ def get_transformation_func(item, type_transformation):
 
 def keys_equality(input_dict, counter_dict):
     try:
-        return set(input_dict) <= set(counter_dict)
+        return input_dict.keys() <= counter_dict.keys()
     except (TypeError, AttributeError):
         return False
 
@@ -81,16 +81,16 @@ def _scale(input_dict, counter_dict):  # noqa:C901
 
         # the validation can be done on top level, life is good
         if NESTED not in item:
-            validated_items[key] = post_transformation(validation_func(key=key, val=pre_transformation(val), **item))
+            validated_items[key] = post_transformation(validation_func(pre_transformation(val), key, item))
             continue
 
         type_ = item["type"]
         if type_ == TYPEDICT:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
             validated_items[key] = post_transformation(_scale(pre_transformation(input_dict[key]), counter_dict[key][NESTED]))
 
         elif type_ == TYPELIST:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
             validated_items[key] = item.get(EMPTYLIST, []) if len(val) == 0 else []
 
             try:
@@ -100,13 +100,13 @@ def _scale(input_dict, counter_dict):  # noqa:C901
 
             for nested_item in val:
                 try:
-                    validated_items[key].append(post_transformation(validation_func(key=key, val=pre_transformation(nested_item), **item[NESTED])))
+                    validated_items[key].append(post_transformation(validation_func(pre_transformation(nested_item), key, item[NESTED])))
                 except Invalid:
                     if not item.get(SKIPFAILED):
                         raise
 
         elif type_ == TYPELISTDICTS:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
             validated_items[key] = []
             for nested_item in val:
                 try:
@@ -116,7 +116,7 @@ def _scale(input_dict, counter_dict):  # noqa:C901
                         raise
 
         elif type_ == TYPEASOARR:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
 
             for nested_key, nested_val in val.items():
                 # TODO this could be nicer
@@ -163,16 +163,16 @@ def _validate(input_dict, counter_dict):  # noqa:C901
 
         # the validation can be done on top level, life is good
         if NESTED not in item:
-            validated_items[key] = validation_func(key=key, val=val, **item)
+            validated_items[key] = validation_func(val, key, item)
             continue
 
         type_ = item["type"]
         if type_ == TYPEDICT:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
             validated_items[key] = _validate(input_dict[key], counter_dict[key][NESTED])
 
         elif type_ == TYPELIST:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
             validated_items[key] = item.get(EMPTYLIST, []) if len(val) == 0 else []
 
             try:
@@ -182,13 +182,13 @@ def _validate(input_dict, counter_dict):  # noqa:C901
 
             for nested_item in val:
                 try:
-                    validated_items[key].append(validation_func(key=key, val=nested_item, **item[NESTED]))  # ADD test item nested
+                    validated_items[key].append(validation_func(nested_item, key, item[NESTED]))
                 except Invalid:
                     if not item.get(SKIPFAILED):
                         raise
 
         elif type_ == TYPELISTDICTS:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
             validated_items[key] = []
             for nested_item in val:
                 try:
@@ -198,7 +198,7 @@ def _validate(input_dict, counter_dict):  # noqa:C901
                         raise
 
         elif type_ == TYPEASOARR:
-            validation_func(key=key, val=val, **item)
+            validation_func(val, key, item)
 
             for nested_key, nested_val in val.items():
                 # TODO this could be nicer
@@ -225,7 +225,7 @@ def _eval_all_list(key, val, item, pre_fn, post_fn, loc, errors):
     skip_failed = bool(item.get(SKIPFAILED))
     for idx, nested_item in enumerate(val):
         try:
-            out_list.append(post_fn(elem_func(key=key, val=pre_fn(nested_item), **item[NESTED])))
+            out_list.append(post_fn(elem_func(pre_fn(nested_item), key, item[NESTED])))
         except Invalid as exc:
             if not skip_failed:
                 errors.append({"loc": (*loc, idx), "msg": str(exc)})
@@ -266,7 +266,7 @@ def _eval_all_nested(key, val, item, validation_func, pre_fn, post_fn, use_trans
         errors.append({"loc": loc, "msg": f"type {type_} can't handle nested structures, use {TYPEASOARR}, {TYPELISTDICTS}, {TYPEDICT} instead"})
         return
     try:
-        validation_func(key=key, val=val, **item)
+        validation_func(val, key, item)
     except Invalid as exc:
         errors.append({"loc": loc, "msg": str(exc)})
         return
@@ -317,7 +317,7 @@ def _eval_all_single_key(key, item, input_dict, use_transforms, prefix, validate
         return
     if NESTED not in item:
         try:
-            validated_items[key] = post_fn(validation_func(key=key, val=pre_fn(val), **item))
+            validated_items[key] = post_fn(validation_func(pre_fn(val), key, item))
         except Invalid as exc:
             errors.append({"loc": loc, "msg": str(exc)})
     else:

@@ -69,6 +69,18 @@ class TestFieldBoundsDroppedByClassAdaptor(unittest.TestCase):
         with self.assertRaises(Invalid):
             ca.validate({'x': 10})
 
+    def test_float_gt_and_lt_enforced_when_validated_via_class_adaptor(self):
+        @dataclass
+        class BoundedFloat:
+            x: float = Field(gt=1.5, lt=5.5)
+
+        ca = ClassAdaptor(BoundedFloat)
+        self.assertEqual(ca.validate({'x': 2.5}), {'x': 2.5})
+        with self.assertRaises(Invalid):
+            ca.validate({'x': 1.5})
+        with self.assertRaises(Invalid):
+            ca.validate({'x': 5.5})
+
 
 if __name__ == '__main__':
     unittest.main()

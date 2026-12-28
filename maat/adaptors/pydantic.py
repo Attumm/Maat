@@ -6,9 +6,9 @@ from typing import Any, ClassVar, Dict, Generic, TypeVar
 
 from ..exceptions import Invalid
 from ._pydantic_bridge import (
-    FieldInfo, _PydanticImportHook, _to_pydantic_core_error, accepts_info_arg,
-    attach_hash, attach_model_dunders, build_core_schema, build_obj_schema_pa,
-    compact_or_indented_json, dump_any_value, dump_model_pa, format_validation_message,
+    FieldInfo, _PydanticImportHook, _instance_to_shallow_dict, _to_pydantic_core_error, accepts_info_arg,
+    attach_hash, attach_model_dunders, build_core_schema, build_obj_schema_pa, can_fast_dict,
+    compact_or_indented_json, dump_any_value, dump_model_pa, fast_validate_dict, format_validation_message,
     get_or_init_extra_dict, install_pydantic_bridge, json_norm, json_safe_err_val,
     lookup_fields_set, new_pa_instance, parameterize_generic_model, run_into_pa,
 )
@@ -30,10 +30,17 @@ def ConfigDict(**kwargs):  # noqa: N802
 
 class ValidationError(Invalid, ValueError):
     def __init__(self, message, errors, title='ValidationError'):
-        super().__init__(message)
-        self.title, self._errors = title, errors
+        super().__init__(message or '')
+        self.title, self._errors, self._msg = title, errors, message
+
+    def __str__(self):
+        if self._msg is None:
+            self._msg = format_validation_message(self.title, self._errors)
+        return self._msg
 
     def errors(self, *, include_url=False, include_context=True, include_input=True):
+        if include_context and include_input:
+            return [dict(e, ctx=dict(e['ctx'])) if 'ctx' in e else dict(e) for e in self._errors]
         return [{k: (dict(v) if k == 'ctx' else v) for k, v in err.items() if (include_context or k != 'ctx') and (include_input or k != 'input')} for err in self._errors]
 
     def error_count(self):
@@ -82,6 +89,8 @@ class PydanticAdapter(Generic[T]):
         return dict(self._model_fields)
 
     def _validate_raw_for_container(self, data, strict=None, from_json=False, from_attributes=None, context=None):
+        if strict is None and not from_json and context is None and can_fast_dict(self, data):
+            return fast_validate_dict(self, data)
         try:
             return run_into_pa(self, data, strict=strict, from_attributes=from_attributes, from_json=from_json, context=context)
         except ValidationError as exc:
@@ -160,15 +169,25 @@ class BaseModel:
     __class_getitem__ = classmethod(parameterize_generic_model)
 
     def __init__(self, **kwargs):
-        run_into_pa(PydanticAdapter(type(self)), kwargs, target=self)
+        run_into_pa(type(self).__dict__.get('__maat_pa__') or PydanticAdapter(type(self)), kwargs, target=self)
 
-    model_validate = parse_obj = classmethod(lambda cls, obj, **kw: PydanticAdapter(cls).validate_python(obj, **kw))
-    model_validate_json = parse_raw = classmethod(lambda cls, data, **kw: PydanticAdapter(cls).validate_json(data, **kw))
-    model_validate_strings = classmethod(lambda cls, obj, **kw: PydanticAdapter(cls).validate_strings(obj, **kw))
-    model_json_schema = schema = classmethod(lambda cls, by_alias=True: PydanticAdapter(cls).json_schema(by_alias=by_alias))
-    model_tool_schema = classmethod(lambda cls, name=None, description=None: PydanticAdapter(cls).tool_schema(name, description))
-    schema_json = classmethod(lambda cls, by_alias=True, indent=None: compact_or_indented_json(PydanticAdapter(cls).json_schema(by_alias=by_alias), indent))
-    model_fields_set = property(lambda s: set(fs) if (fs := lookup_fields_set(s)) is not None else set(PydanticAdapter(type(s)).dump_python(s).keys()))
+    @classmethod
+    def model_validate(cls, obj, *, strict=None, from_attributes=None, context=None):
+        pa = cls.__dict__.get('__maat_pa__') or PydanticAdapter(cls)
+        if strict is None and from_attributes is None and context is None and can_fast_dict(pa, obj):
+            try:
+                return fast_validate_dict(pa, obj)
+            except _PydMultiError as exc:
+                raise ValidationError(None, errors=exc.errors, title=pa._cls_name) from None
+        return pa.validate_python(obj, strict=strict, from_attributes=from_attributes, context=context)
+
+    parse_obj = model_validate
+    model_validate_json = parse_raw = classmethod(lambda cls, data, **kw: (cls.__dict__.get('__maat_pa__') or PydanticAdapter(cls)).validate_json(data, **kw))
+    model_validate_strings = classmethod(lambda cls, obj, **kw: (cls.__dict__.get('__maat_pa__') or PydanticAdapter(cls)).validate_strings(obj, **kw))
+    model_json_schema = schema = classmethod(lambda cls, by_alias=True: (cls.__dict__.get('__maat_pa__') or PydanticAdapter(cls)).json_schema(by_alias=by_alias))
+    model_tool_schema = classmethod(lambda cls, name=None, description=None: (cls.__dict__.get('__maat_pa__') or PydanticAdapter(cls)).tool_schema(name, description))
+    schema_json = classmethod(lambda cls, by_alias=True, indent=None: compact_or_indented_json((cls.__dict__.get('__maat_pa__') or PydanticAdapter(cls)).json_schema(by_alias=by_alias), indent))
+    model_fields_set = property(lambda s: set(fs) if (fs := lookup_fields_set(s)) is not None else set(_instance_to_shallow_dict(s).keys()))
     model_extra = __pydantic_extra__ = property(lambda s: get_or_init_extra_dict(s) if PydanticAdapter(type(s))._extra_mode == 'allow' else None)
     model_dump = dict = lambda s, **kw: PydanticAdapter(type(s)).dump_python(s, **kw)
     model_dump_json = json = lambda s, **kw: PydanticAdapter(type(s)).dump_json(s, **kw).decode('utf-8')
