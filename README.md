@@ -853,9 +853,7 @@ types.pop("bool", None)
 
 ## 9. Secure Validation on Encrypted Data
 
-Maat supports validating encrypted data **without keeping plaintext in the resulting payload**. By pairing `pre_transform` (decrypt) with `transform` (re-encrypt), Maat decrypts each field momentarily during validation, enforces all validation rules, and immediately re-encrypts valid values — helping maintain data privacy and regulatory compliance (e.g., GDPR).
-
-> **Security Note:** The AES-ECB helper below mirrors [`tests/test_validation_on_encrypted_values.py`](https://github.com/Attumm/Maat/blob/main/tests/test_validation_on_encrypted_values.py) for deterministic demonstration purposes only. Always use authenticated encryption (such as AES-GCM with unique nonces) in production systems.
+Maat supports validating encrypted data **without keeping plaintext in the resulting payload**. By pairing `pre_transform` (decrypt) with `transform` (re-encrypt), Maat decrypts each field momentarily during validation, enforces all validation rules, and immediately re-encrypts valid values, helping maintain data privacy and regulatory compliance (e.g., GDPR).
 
 ```python
 import base64
@@ -866,22 +864,22 @@ from maat import ClassAdaptor, Invalid
 
 
 def encode(msg_text):
-    """Encrypt plaintext with AES-ECB (demo only) and return base64 string."""
-    secret_key = os.environ.get("secret", "veryMuchSecret").encode("utf-8")
-    msg_text_bytes = msg_text.rjust(32).encode("utf-8")
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    return base64.b64encode(cipher.encrypt(msg_text_bytes)).decode("utf-8")
+    """Encrypt plaintext with AES-GCM and return base64 string."""
+    secret_key = base64.b64decode(os.environ["secret"])
+    cipher = AES.new(secret_key, AES.MODE_GCM, nonce=os.urandom(12))
+    ciphertext, tag = cipher.encrypt_and_digest(msg_text.encode("utf-8"))
+    return base64.b64encode(cipher.nonce + tag + ciphertext).decode("utf-8")
 
 
 def decode(encoded):
-    """Decrypt base64 AES-ECB ciphertext (demo only) and strip padding."""
-    secret_key = os.environ.get("secret", "veryMuchSecret").encode("utf-8")
-    cipher = AES.new(secret_key, AES.MODE_ECB)
-    decrypted_bytes = cipher.decrypt(base64.b64decode(encoded))
-    return decrypted_bytes.decode("utf-8").lstrip()
+    """Verify and decrypt base64 AES-GCM ciphertext."""
+    secret_key = base64.b64decode(os.environ["secret"])
+    raw = base64.b64decode(encoded)
+    cipher = AES.new(secret_key, AES.MODE_GCM, nonce=raw[:12])
+    return cipher.decrypt_and_verify(raw[28:], raw[12:28]).decode("utf-8")
 
 
-os.environ["secret"] = "super super secret key".rjust(32)
+os.environ["secret"] = base64.b64encode(os.urandom(32)).decode("utf-8")
 maat.registered_transformation["encode"] = encode
 maat.registered_transformation["decode"] = decode
 
@@ -895,10 +893,9 @@ encrypted_record = maat.scale(
     {"name": "John Doe", "address": "John Doe Street"},
     ingest_schema,
 )
-assert encrypted_record == {
-    "name": "LcyInWDZsUv22ocRHM3+yg7QO9ArjlhP2R9v5CSZIRc=",
-    "address": "LcyInWDZsUv22ocRHM3+yryn2OYg2jesvpgClxA/sdQ=",
-}
+assert encrypted_record["name"] != "John Doe"
+assert decode(encrypted_record["name"]) == "John Doe"
+assert decode(encrypted_record["address"]) == "John Doe Street"
 
 # 2. Decrypt -> validate -> re-encrypt already-encrypted records via maat.scale()
 encrypted_validation_schema = {
@@ -917,7 +914,9 @@ encrypted_validation_schema = {
 }
 
 revalidated_record = maat.scale(encrypted_record, encrypted_validation_schema)
-assert revalidated_record == encrypted_record
+assert revalidated_record != encrypted_record
+assert decode(revalidated_record["name"]) == "John Doe"
+assert decode(revalidated_record["address"]) == "John Doe Street"
 
 
 # 3. Same decrypt -> validate -> re-encrypt workflow with ClassAdaptor
@@ -928,8 +927,9 @@ class EncryptedCustomer:
 
 customer_adaptor = ClassAdaptor(EncryptedCustomer)
 customer = customer_adaptor.to_instance(encrypted_record)
-assert customer.name == encrypted_record["name"]
-assert customer.address == encrypted_record["address"]
+assert customer.name != encrypted_record["name"]
+assert decode(customer.name) == "John Doe"
+assert decode(customer.address) == "John Doe Street"
 
 # Invalid underlying plaintext inside ciphertext still fails validation before re-encrypting
 strict_jane_schema = {
