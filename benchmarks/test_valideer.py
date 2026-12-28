@@ -1,12 +1,15 @@
-import re
-import subprocess
+import collections
+import collections.abc
+from importlib.metadata import version as _pkg_version
 
-import dateutil.parser
-import valideer as V
+for _attr in ('Mapping', 'MutableMapping', 'Sequence', 'Iterable', 'Callable'):
+    if not hasattr(collections, _attr):
+        setattr(collections, _attr, getattr(collections.abc, _attr))
 
-# valideer appears to provide no way of getting the installed version
-p = subprocess.run(['pip', 'freeze'], stdout=subprocess.PIPE, encoding='utf8', check=True)
-valideer_version = re.search(r'valideer==(.+)', p.stdout).group(1)
+import dateutil.parser  # noqa: E402
+import valideer as V  # noqa: E402
+
+valideer_version = _pkg_version('valideer')
 
 
 class TestValideer:
