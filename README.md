@@ -8,7 +8,7 @@ Maat is an extensible transformation and validation library for Python, designed
 
 Like Maat's scale, the library weighs an input dictionary against a counter-dictionary validation schema (`counter_dict`) to produce a new validated and optionally transformed dictionary, or hydrates plain Python classes and dataclasses directly with zero external runtime dependencies.
 
-Maat runs pure-stdlib `dict -> dict` validation in roughly 6 microseconds with zero object allocation, or compiles plain Python classes and `@dataclass` types (`frozen=True`, `slots=True`, `typing.Annotated`) once into a `WeakKeyDictionary` cache for direct `__dict__` and slot hydration without `BaseModel` inheritance or metaclasses. With a 215-line core, PEP 561 `py.typed` metadata, and zero runtime or C/Rust binary wheel dependencies, it installs cleanly in any sandbox, container, WASM, or serverless runtime and uses only native Python syntax that AI agents and engineers write without framework DSL drift.
+Maat runs pure-stdlib `dict -> dict` validation in roughly 5 microseconds with zero object allocation, or compiles plain Python classes and `@dataclass` types (`frozen=True`, `slots=True`, `typing.Annotated`) once into a `WeakKeyDictionary` cache for direct `__dict__` and slot hydration without `BaseModel` inheritance or metaclasses. With a 215-line core, PEP 561 `py.typed` metadata, and zero runtime or C/Rust binary wheel dependencies, it installs cleanly in any sandbox, container, WASM, or serverless runtime and uses only native Python syntax that AI agents and engineers write without framework DSL drift.
 
 ## Key Features
 
@@ -17,7 +17,7 @@ Maat runs pure-stdlib `dict -> dict` validation in roughly 6 microseconds with z
 * **Encryption and Decryption Workflows:** Validate encrypted payloads in flight (`pre_transform` -> validate -> `transform`) so sensitive fields remain encrypted at rest and after validation.
 * **Deep Nesting:** Nested dicts, typed lists, lists of dicts, and associative maps are first-class citizens up to Python's recursion limit.
 * **Zero Dependencies:** Core Maat uses only the Python standard library (`test-requirements.txt` is used exclusively for the test suite).
-* **Top-Tier Performance:** Ranked fastest among popular Python validation libraries in Pydantic's open-source benchmark suite.
+* **Top-Tier Performance:** Fastest pure-Python validation library in Pydantic's open-source benchmark suite (`5.0μs`, within `1.2x` of Rust-backed Pydantic v2, with zero binary dependencies).
 
 ---
 
@@ -31,10 +31,11 @@ pip install maat
 
 ## Choose Your Style: Dictionary Schemas or Plain Python Classes
 
-Maat gives you two interchangeable ways to define schemas over the exact same validation engine — pick whichever fits your project (or mix both):
+Maat gives you three interchangeable ways to define schemas over the exact same validation engine, so you can pick whichever fits your project (or mix them):
 
-* **[Dictionary Schemas (`validate` and `scale`)](#1-quickstart-validate-and-fail-fast-invalid)** — Define schemas as plain Python dictionaries matching your data shape directly.
-* **[Plain Classes and Dataclasses (`validate_class`, `to_instance`, `to_dict`)](#7-plain-python-class-and-dataclass-schemas)** — Define schemas with standard Python classes or any `@dataclass` (zero base-class inheritance), compiled once on first use and cached automatically in a `WeakKeyDictionary`.
+* **[Dictionary Schemas (`validate` and `scale`)](#1-quickstart-validate-and-fail-fast-invalid):** Define schemas as plain Python dictionaries matching your data shape directly.
+* **[Plain Classes and Dataclasses (`validate_class`, `to_instance`, `to_dict`)](#7-plain-python-class-and-dataclass-schemas):** Define schemas with standard Python classes or any `@dataclass` (zero base-class inheritance), compiled once on first use and cached automatically in a `WeakKeyDictionary`.
+* **[Pydantic-Compatible Adapter (`BaseModel`, `Field`, `TypeAdapter`, and Tool Schemas)](#75-pydantic-compatible-adapter-basemodel-field-configdict-typeadapter-ai-tool-schemas-and-fastapi):** Drop-in zero-dependency `BaseModel` compatibility for FastAPI, serverless handlers, and AI function-calling schemas.
 
 ### Style 1: Dictionary Schema ([Full Guide](#1-quickstart-validate-and-fail-fast-invalid))
 
@@ -85,7 +86,7 @@ assert to_dict(address) == validated
 
 ## 1. Quickstart (`validate` and Fail-Fast `Invalid`)
 
-`validate(input_dict, counter_dict)` validates an input dictionary against a schema and returns a new validated dictionary. Maat follows a **fail-fast** policy and raises `maat.Invalid` immediately when a value, type, or key is invalid.
+`validate(input_dict, counter_dict)` validates an input dictionary against a schema and returns a new validated dictionary. By default, Maat follows a **fail-fast** policy and raises `maat.Invalid` immediately when a value, type, or key is invalid; pass `handle_all_errors=True` to `validate()` or `scale()` (or call `collect_all_errors()`) when you want every validation error collected in `exc.errors` across a full payload.
 
 ```python
 from maat import Invalid, validate
@@ -959,16 +960,20 @@ This project is being used in production by multiple companies.
 
 ## Benchmark
 
-Benchmark open-sourced from [Pydantic](https://github.com/pydantic/pydantic/tree/7f90b2f342ba338957bb8dfff3ead760edcdd9bf/benchmarks)
+Benchmark open-sourced from [Pydantic](https://github.com/pydantic/pydantic/tree/7f90b2f342ba338957bb8dfff3ead760edcdd9bf/benchmarks). Run on Apple M4 with Python 3.12:
 
 Package | Version | Relative Performance | Mean validation time
 --- | --- | --- | ---
-maat | `3.0.4` |  | 15.8μs
-attrs + cattrs | `21.2.0` | 2.4x slower | 37.6μs
-pydantic | `1.8.2` | 2.5x slower | 39.7μs
-voluptuous | `0.12.1` | 6.2x slower | 98.6μs
-marshmallow | `3.13.0` | 7.2x slower | 114.1μs
-trafaret | `2.1.0` | 7.5x slower | 118.5μs
-schematics | `2.1.1` | 26.6x slower | 420.9μs
-django-rest-framework | `3.12.4` | 30.4x slower | 482.2μs
-cerberus | `1.3.4` | 55.6x slower | 880.2μs
+pydantic2 | `2.14.4` |  | 4.0μs
+maat | `3.2.0` | 1.2x slower | 5.0μs
+maat (classes) | `3.2.0` | 1.4x slower | 5.5μs
+maat (pydantic) | `3.2.0` | 3.5x slower | 14.0μs
+valideer | `0.4.2` | 4.0x slower | 16.2μs
+attrs + cattrs | `26.1.0` | 4.5x slower | 18.3μs
+pydantic | `1.10.27` | 5.3x slower | 21.3μs
+marshmallow | `4.4.0` | 8.8x slower | 35.4μs
+voluptuous | `0.16.0` | 11.0x slower | 44.3μs
+trafaret | `2.1.1` | 11.5x slower | 46.2μs
+schematics | `2.1.1` | 46.3x slower | 186.7μs
+django-rest-framework | `3.18.3` | 46.4x slower | 187.1μs
+cerberus | `1.3.8` | 97.2x slower | 391.8μs
