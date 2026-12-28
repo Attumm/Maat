@@ -6,8 +6,10 @@ import enum
 from functools import cached_property
 import importlib.abc
 import inspect
+from ipaddress import IPv4Address, IPv6Address
 import json
 import math
+from pathlib import PurePath
 import sys
 import threading
 from typing import Any, ClassVar, Dict, TypeVar, Union, get_args, get_origin
@@ -161,7 +163,7 @@ def normalize_json_scalar(val):
         return normalize_json_scalar(val.value)
     if isinstance(val, (bytes, bytearray)):
         return bytes(val).decode('utf-8')
-    if isinstance(val, UUID):
+    if isinstance(val, (UUID, PurePath, IPv4Address, IPv6Address)):
         return str(val)
     if isinstance(val, (datetime, date, time)):
         iso = val.isoformat()

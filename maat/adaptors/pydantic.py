@@ -5,6 +5,7 @@ import sys
 from typing import Any, ClassVar, Dict, Generic, TypeVar
 
 from ..exceptions import Invalid
+from ..validations import Email as EmailStr, HttpUrl, Url as AnyUrl
 from ._pydantic_bridge import (
     FieldInfo, _PydanticImportHook, _instance_to_shallow_dict, _to_pydantic_core_error, accepts_info_arg,
     attach_hash, attach_model_dunders, build_core_schema, build_obj_schema_pa, can_fast_dict,
@@ -53,8 +54,8 @@ class ValidationError(Invalid, ValueError):
 def Field(default=dataclasses.MISSING, *, default_factory=dataclasses.MISSING, **kw):  # noqa: N802
     default = dataclasses.MISSING if default is Ellipsis else default
     pat, ch = (kw.get('pattern') if kw.get('pattern') is not None else kw.get('regex')), kw.get('choices')
-    maat_c = {k: v for k, v in (('min_length', kw.get('min_length')), ('max_length', kw.get('max_length')), ('regex', pat), ('min_amount', kw.get('ge')), ('max_amount', kw.get('le')), ('gt', kw.get('gt')), ('lt', kw.get('lt')), ('choices', ch), ('cast', kw.get('cast')), ('optional', kw.get('optional'))) if v is not None}
-    pyd_c = {k: v for k, v in (('strict', kw.get('strict')), ('coerce_numbers_to_str', kw.get('coerce_numbers_to_str')), ('min_length', kw.get('min_length')), ('max_length', kw.get('max_length')), ('pattern', pat), ('ge', kw.get('ge')), ('gt', kw.get('gt')), ('le', kw.get('le')), ('lt', kw.get('lt')), ('multiple_of', kw.get('multiple_of')), ('allow_inf_nan', kw.get('allow_inf_nan')), ('choices', tuple(ch) if ch is not None else None), ('optional', kw.get('optional'))) if v is not None}
+    maat_c = {k: v for k, v in (('min_length', kw.get('min_length')), ('max_length', kw.get('max_length')), ('regex', pat), ('min_amount', kw.get('ge')), ('max_amount', kw.get('le')), ('gt', kw.get('gt')), ('lt', kw.get('lt')), ('max_digits', kw.get('max_digits')), ('decimal_places', kw.get('decimal_places')), ('choices', ch), ('cast', kw.get('cast')), ('optional', kw.get('optional'))) if v is not None}
+    pyd_c = {k: v for k, v in (('strict', kw.get('strict')), ('coerce_numbers_to_str', kw.get('coerce_numbers_to_str')), ('min_length', kw.get('min_length')), ('max_length', kw.get('max_length')), ('pattern', pat), ('ge', kw.get('ge')), ('gt', kw.get('gt')), ('le', kw.get('le')), ('lt', kw.get('lt')), ('multiple_of', kw.get('multiple_of')), ('max_digits', kw.get('max_digits')), ('decimal_places', kw.get('decimal_places')), ('allow_inf_nan', kw.get('allow_inf_nan')), ('choices', tuple(ch) if ch is not None else None), ('optional', kw.get('optional'))) if v is not None}
     meta = {'maat': maat_c, 'pyd_constraints': pyd_c, 'pydantic': {k: kw[k] for k in ('alias', 'frozen', 'description', 'title', 'examples') if kw.get(k) is not None}}
     return dataclasses.field(default_factory=default_factory, metadata=meta) if default_factory is not dataclasses.MISSING else (dataclasses.field(default=default, metadata=meta) if default is not dataclasses.MISSING else dataclasses.field(metadata=meta))
 
@@ -213,4 +214,4 @@ install_pydantic_bridge(BaseModel)
 if not any(isinstance(f, _PydanticImportHook) for f in sys.meta_path):
     sys.meta_path.insert(0, _PydanticImportHook(BaseModel))
 
-__all__ = ['BaseModel', 'ConfigDict', 'Field', 'FieldInfo', 'PydanticAdapter', 'TypeAdapter', 'ValidationError', 'ValidationInfo', '_to_pydantic_core_error', 'field_validator', 'model_validator', 'pydantic_model']
+__all__ = ['AnyUrl', 'BaseModel', 'ConfigDict', 'EmailStr', 'Field', 'FieldInfo', 'HttpUrl', 'PydanticAdapter', 'TypeAdapter', 'ValidationError', 'ValidationInfo', '_to_pydantic_core_error', 'field_validator', 'model_validator', 'pydantic_model']

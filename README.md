@@ -170,10 +170,24 @@ except Invalid as exc:
 | Type | Python Input | Supported Validator Constraints |
 | --- | --- | --- |
 | `'str'` | `str` | `min_length`, `max_length`, `regex`, `choices`, `cast` |
-| `'int'` | `int` | `min_amount`, `max_amount`, `cast` |
-| `'float'` | `float` (rejects `NaN`) | `min_amount`, `max_amount`, `cast` |
-| `'uuid'` | `str` (valid UUIDv4) | *(validates UUID version 4 format)* |
+| `'int'` | `int` | `min_amount`, `max_amount`, `gt`, `lt`, `cast` |
+| `'float'` | `float` (rejects `NaN`) | `min_amount`, `max_amount`, `gt`, `lt`, `cast` |
+| `'bool'` | `bool` | `choices`, `cast` (`'true'`/`'false'`/`1`/`0`) |
+| `'bytes'` | `bytes` | `min_length`, `max_length`, `choices`, `encoding`, `cast` (`str` / `bytearray`) |
+| `'decimal'` | `decimal.Decimal` (finite) | `min_amount`, `max_amount`, `gt`, `lt`, `max_digits`, `decimal_places`, `choices`, `cast` |
+| `'datetime'` | `datetime.datetime` | `formats` (default ISO-8601), `min_amount`, `max_amount`, `gt`, `lt`, `tz` (`'aware'` / `'naive'`), `cast` |
+| `'date'` | `datetime.date` | `formats` (default `YYYY-MM-DD`), `min_amount`, `max_amount`, `gt`, `lt`, `cast` |
+| `'time'` | `datetime.time` | `formats` (default ISO time), `min_amount`, `max_amount`, `gt`, `lt`, `tz` (`'aware'` / `'naive'`), `cast` |
+| `'timedelta'` | `datetime.timedelta` | `min_amount`, `max_amount`, `gt`, `lt`, `cast` (ISO duration / `HH:MM:SS` / seconds) |
+| `'uuid'` | `str` or `uuid.UUID` | `version` (default `4`; `None` for any UUID version), `cast` (returns `UUID`) |
+| `'enum'` | `enum.Enum` (or exact literal) | `enum_cls`, `choices`, `cast` |
+| `'email'` | `str` (`Email` / `EmailStr`) | `min_length`, `max_length`, `regex`, `choices`, `cast` (strips whitespace and lowercases domain) |
+| `'url'` | `str` (`Url` / `HttpUrl` / `AnyUrl`) | `schemes` (default `('http', 'https')`), `min_length`, `max_length`, `regex`, `choices`, `cast` |
+| `'ip'`, `'ipv4'`, `'ipv6'` | `str`, `IPv4Address`, `IPv6Address` | `version` (`None`, `4`, `6`), `cast` (returns `IPv4Address` / `IPv6Address`) |
+| `'path'` | `pathlib.PurePath` (`Path`) | `allow_relative` (default `True`), `cast` (`str` -> `Path`) |
 | `'list'` | `list` | `min_amount`, `max_amount`, plus optional `nested`, `skip_failed`, `empty_list` |
+| `'set'`, `'frozenset'` | `set` / `frozenset` | `min_amount`, `max_amount`, `items` (element validator spec), `cast` |
+| `'tuple'` | `tuple` | `min_amount`, `max_amount`, `items` (uniform element spec or tuple of positional specs), `cast` |
 | `'dict'` | `dict` | `min_amount`, `max_amount`, `key_regex`, plus optional `nested` |
 | `'list_dicts'` | `list` of `dict` | `min_amount`, `max_amount`, `nested` (dict schema), `skip_failed` |
 | `'aso_array'` | `dict` mapping dynamic keys to `dict` | `min_amount`, `max_amount`, `key_regex`, `nested` (dict schema) |
@@ -826,6 +840,8 @@ def strict_bool(val, key=None, *args, **kwargs):
     return val
 
 
+orig_datetime = types["datetime"]
+orig_bool = types["bool"]
 types["custom_datetime"] = datetime_parse
 types["datetime"] = datetime_parse
 types["bool"] = strict_bool
@@ -871,8 +887,8 @@ assert event.created == datetime(2022, 1, 28, 15, 1, 46)
 assert event.release_date == datetime(2026, 12, 25, 0, 0)
 
 types.pop("custom_datetime", None)
-types.pop("datetime", None)
-types.pop("bool", None)
+types["datetime"] = orig_datetime
+types["bool"] = orig_bool
 ```
 
 ---
