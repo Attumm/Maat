@@ -27,6 +27,7 @@ from .validations import (
     timedelta_validation,
     tuple_validation,
     types,
+    union_validation,
     url_validation,
     uuid_validation,
 )
@@ -93,7 +94,7 @@ __all__ = [
     'int_validation', 'str_validation', 'float_validation', 'list_validation', 'dict_validation', 'uuid_validation',
     'bool_validation', 'bytes_validation', 'decimal_validation', 'datetime_validation', 'date_validation',
     'time_validation', 'timedelta_validation', 'enum_validation', 'set_validation', 'frozenset_validation',
-    'tuple_validation', 'email_validation', 'url_validation', 'ip_validation', 'ipv4_validation', 'ipv6_validation',
+    'tuple_validation', 'union_validation', 'email_validation', 'url_validation', 'ip_validation', 'ipv4_validation', 'ipv6_validation',
     'path_validation', 'Email', 'EmailStr', 'Url', 'AnyUrl', 'HttpUrl',
     'validate', 'collect_all_errors', 'ClassAdapter', 'ClassAdaptor', 'compile_class',
     'validate_class', 'scale_class', 'to_instance', 'to_dict',

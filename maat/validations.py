@@ -233,6 +233,29 @@ def list_validation(val, key=None, min_amount=None, max_amount=None, *args, **kw
     return list_item_validation(val, key, {'min_amount': min_amount, 'max_amount': max_amount})
 
 
+_EXACT_SCALAR_TYPES = {
+    'int': int, 'str': str, 'float': float, 'bool': bool, 'bytes': bytes,
+    'set': set, 'frozenset': frozenset, 'tuple': tuple, 'list': list, 'dict': dict,
+    'date': date, 'datetime': datetime, 'time': time, 'timedelta': timedelta,
+}
+
+
+def _validate_dict_entries(val, key, keys_spec, values_spec):
+    kfn = _lookup_elem_validator(keys_spec, key) if keys_spec is not None else None
+    vfn = _lookup_elem_validator(values_spec, key) if values_spec is not None else None
+    k_str_fast = keys_spec is not None and len(keys_spec) == 1 and keys_spec.get('type') == 'str'
+    v_exact = _EXACT_SCALAR_TYPES.get(values_spec.get('type')) if (values_spec is not None and len(values_spec) == 1) else None
+    if v_exact is float:
+        v_exact = None
+    v_null = bool(values_spec and values_spec.get('nullable'))
+    out = {}
+    for k, v in val.items():
+        nk = k if (k_str_fast and type(k) is str) else (kfn(k, key, keys_spec) if kfn is not None else k)
+        nv = v if (v_exact is not None and type(v) is v_exact) else (None if (v_null and v is None) else (vfn(v, key, values_spec) if vfn is not None else v))
+        out[nk] = nv
+    return out
+
+
 def dict_item_validation(val, key, item):
     if not isinstance(val, dict):
         raise Invalid(f'"{key}": is not a dictionary')
@@ -248,11 +271,14 @@ def dict_item_validation(val, key, item):
             for k in val.keys():
                 if not _match_regex(key_regex, str(k)):
                     raise Invalid(f'{key}: has dictionary key "{k}" that does not adhere to regex {key_regex}')
+        keys_spec, values_spec = item.get('keys'), item.get('values')
+        if keys_spec is not None or values_spec is not None:
+            return _validate_dict_entries(val, key, keys_spec, values_spec)
     return val
 
 
-def dict_validation(val, key=None, min_amount=None, max_amount=None, key_regex=None, *args, **kwargs):
-    return dict_item_validation(val, key, {'min_amount': min_amount, 'max_amount': max_amount, 'key_regex': key_regex})
+def dict_validation(val, key=None, min_amount=None, max_amount=None, key_regex=None, keys=None, values=None, *args, **kwargs):
+    return dict_item_validation(val, key, {'min_amount': min_amount, 'max_amount': max_amount, 'key_regex': key_regex, 'keys': keys, 'values': values})
 
 
 def uuid_item_validation(val, key, item):
@@ -838,6 +864,59 @@ def path_validation(val, key=None, allow_relative=True, cast=None, *args, **kwar
     return path_item_validation(val, key, {'allow_relative': allow_relative, 'cast': cast})
 
 
+def _try_union_branch(val, key, bspec, cast_mode):
+    if val is None and isinstance(bspec, dict) and bspec.get('nullable'):
+        return True, None
+    vfn = _lookup_elem_validator(bspec, key)
+    if cast_mode and bspec.get('type') == 'str' and not bspec.get('cast') and isinstance(val, (list, dict, set, frozenset, tuple)):
+        return False, None
+    eff = bspec
+    if not cast_mode and bspec.get('cast'):
+        eff = {k: v for k, v in bspec.items() if k != 'cast'}
+    elif cast_mode and not bspec.get('cast'):
+        eff = {**bspec, 'cast': True}
+    try:
+        return True, vfn(val, key, eff)
+    except Invalid:
+        return False, None
+
+
+def _match_exact_union_branch(val, key, branches):
+    vtp = type(val)
+    for bspec in branches:
+        if isinstance(bspec, dict) and _EXACT_SCALAR_TYPES.get(bspec.get('type')) is vtp:
+            if len(bspec) == 1 and not (vtp is float and math.isnan(val)):
+                return True, val
+            ok, out = _try_union_branch(val, key, bspec, False)
+            if ok:
+                return True, out
+    return False, None
+
+
+def union_item_validation(val, key, item):
+    branches = item.get('any_of')
+    if not branches or not isinstance(branches, (list, tuple)):
+        raise Invalid(f'key: "{key}" union validation requires non-empty any_of sequence')
+    ok_ex, out_ex = _match_exact_union_branch(val, key, branches)
+    if ok_ex:
+        return out_ex
+    for bspec in branches:
+        ok, out = _try_union_branch(val, key, bspec, False)
+        if ok:
+            return out
+    top_cast = bool(item.get('cast'))
+    for bspec in branches:
+        if top_cast or (isinstance(bspec, dict) and bspec.get('cast')):
+            ok, out = _try_union_branch(val, key, bspec, True)
+            if ok:
+                return out
+    raise Invalid(f'key: "{key}" contains invalid item "{val}": does not match any union type')
+
+
+def union_validation(val, key=None, any_of=None, cast=None, *args, **kwargs):
+    return union_item_validation(val, key, {'any_of': any_of, 'cast': cast})
+
+
 item_validations = {
     int_validation: int_item_validation,
     str_validation: str_item_validation,
@@ -856,6 +935,7 @@ item_validations = {
     set_validation: set_item_validation,
     frozenset_validation: frozenset_item_validation,
     tuple_validation: tuple_item_validation,
+    union_validation: union_item_validation,
     email_validation: email_item_validation,
     url_validation: url_item_validation,
     ip_validation: ip_item_validation,
@@ -864,8 +944,8 @@ item_validations = {
     path_validation: path_item_validation,
 }
 for _orig, _fn in item_validations.items():
-    _fn.takes_item = True
-    _fn.__wrapped__ = _orig
+    setattr(_fn, 'takes_item', True)
+    setattr(_fn, '__wrapped__', _orig)
 
 
 class ValidatorDict(dict):
@@ -876,8 +956,8 @@ class ValidatorDict(dict):
             fn = validation_func
         else:
             fn = lambda val, k, item, f=validation_func: f(key=k, val=val, **item)  # noqa: E731
-            fn.takes_item = True
-            fn.__wrapped__ = validation_func
+            setattr(fn, 'takes_item', True)
+            setattr(fn, '__wrapped__', validation_func)
         super().__setitem__(key, fn)
 
     def update(self, *args, **kwargs):
@@ -906,6 +986,7 @@ types.update({
     'set': set_validation,
     'frozenset': frozenset_validation,
     'tuple': tuple_validation,
+    'union': union_validation,
     'email': email_validation,
     'url': url_validation,
     'ip': ip_validation,

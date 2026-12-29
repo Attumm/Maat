@@ -32,7 +32,9 @@ from .classes import (
 )
 
 _MISSING = object()
-_FIELDS_SET, _SLOTTED_FIELDS_SET, _EXTRA_DATA = {}, {}, {}
+_FIELDS_SET: Dict[int, Any] = {}
+_SLOTTED_FIELDS_SET: Dict[int, Any] = {}
+_EXTRA_DATA: Dict[int, Any] = {}
 _SLOTTED_FIN_HOOKED: 'weakref.WeakSet[type]' = weakref.WeakSet()
 _PYDANTIC_CACHE: 'weakref.WeakKeyDictionary[type, Any]' = weakref.WeakKeyDictionary()
 _PYD_RAW_FIELDS_CACHE: 'weakref.WeakKeyDictionary[type, Any]' = weakref.WeakKeyDictionary()
