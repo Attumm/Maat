@@ -1,33 +1,56 @@
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
 import functools
-from ipaddress import IPv4Address, IPv6Address
 import math
-from pathlib import Path, PurePath
 import re
-import socket
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from .exceptions import Invalid
 
+Decimal = InvalidOperation = IPv4Address = IPv6Address = Path = PurePath = socket = urlsplit = None
 _COMPILE_RE = functools.lru_cache(maxsize=512)(re.compile)
 _TRUE_STRS = {'true', '1', 'yes', 'on', 't', 'y'}
 _FALSE_STRS = {'false', '0', 'no', 'off', 'f', 'n'}
-_ISO_DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})\Z')
-_ISO_TIME_RE = re.compile(r'^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?\Z')
-_ISO_DT_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})(?:[Tt_ ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?\Z')
-_ISO_TD_RE = re.compile(r'^([+-])?P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?\Z')
-_STR_TD_RE = re.compile(r'^([+-])?(?:(\d+) days?,? )?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?\Z')
-_UUID4_STR_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\Z')
-_IPV4_STR_RE = re.compile(r'^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z')
-_CTL_WS_RE = re.compile(r'[\x00-\x20\x7f]')
-_EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+\Z")
-_ASCII_DOMAIN_RE = re.compile(
+_ISO_DATE_PAT = r'^(\d{4})-(\d{2})-(\d{2})\Z'
+_ISO_TIME_PAT = r'^(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?\Z'
+_ISO_DT_PAT = r'^(\d{4})-(\d{2})-(\d{2})(?:[Tt_ ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?\Z'
+_ISO_TD_PAT = r'^([+-])?P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?\Z'
+_STR_TD_PAT = r'^([+-])?(?:(\d+) days?,? )?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?\Z'
+_UUID4_STR_PAT = r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\Z'
+_IPV4_STR_PAT = r'^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z'
+_CTL_WS_PAT = r'[\x00-\x20\x7f]'
+_EMAIL_LOCAL_PAT = r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+\Z"
+_ASCII_DOMAIN_PAT = (
     r'^(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
     r'(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{2,59})\Z'
 )
-_URI_SCHEME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*\Z')
+_URI_SCHEME_PAT = r'^[A-Za-z][A-Za-z0-9+.-]*\Z'
+
+
+def _ensure_decimal():
+    global Decimal, InvalidOperation
+    from decimal import Decimal as _D, InvalidOperation as _IO
+    Decimal, InvalidOperation = _D, _IO
+
+
+def _ensure_ip():
+    global IPv4Address, IPv6Address, socket
+    if socket is None:
+        from ipaddress import IPv4Address as _V4, IPv6Address as _V6
+        import socket as _sock
+        IPv4Address, IPv6Address, socket = _V4, _V6, _sock
+
+
+def _ensure_path():
+    global Path, PurePath
+    if PurePath is None:
+        from pathlib import Path as _P, PurePath as _PP
+        Path, PurePath = _P, _PP
+
+
+def _ensure_url():
+    global urlsplit
+    from urllib.parse import urlsplit as _us
+    urlsplit = _us
 
 
 class Email(str):
@@ -216,7 +239,7 @@ def dict_validation(val, key=None, min_amount=None, max_amount=None, key_regex=N
 
 def uuid_item_validation(val, key, item):
     if item is None or len(item) == 1:
-        if type(val) is str and _UUID4_STR_RE.match(val) is not None:
+        if type(val) is str and _COMPILE_RE(_UUID4_STR_PAT).match(val) is not None:
             return val
         if type(val) is UUID and val.version == 4:
             return val
@@ -326,6 +349,8 @@ def _check_decimal_precision(val, key, max_digits, decimal_places):
 
 
 def decimal_item_validation(val, key, item):
+    if Decimal is None:
+        _ensure_decimal()
     if type(val) is Decimal and val.is_finite() and len(item) == 1:
         return val
     if item.get('cast') and not isinstance(val, Decimal):
@@ -383,7 +408,7 @@ def _cast_datetime(val, key, formats):
         if parsed is not None:
             return parsed
         raise Invalid(f'key: "{key}" contains invalid item "{val}": does not match datetime formats')
-    m = _ISO_DT_RE.match(val)
+    m = _COMPILE_RE(_ISO_DT_PAT).match(val)
     if m:
         yy, mo, dd, hh, mm, ss, frac, zf, sgn, tzh, tzm = m.groups()
         try:
@@ -417,7 +442,7 @@ def _cast_date(val, key, formats):
         if parsed is not None:
             return parsed.date()
         raise Invalid(f'key: "{key}" contains invalid item "{val}": does not match date formats')
-    m = _ISO_DATE_RE.match(val)
+    m = _COMPILE_RE(_ISO_DATE_PAT).match(val)
     if m:
         try:
             return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -449,7 +474,7 @@ def _cast_time(val, key, formats):
         if parsed is not None:
             return parsed.timetz() if parsed.tzinfo else parsed.time()
         raise Invalid(f'key: "{key}" contains invalid item "{val}": does not match time formats')
-    m = _ISO_TIME_RE.match(val)
+    m = _COMPILE_RE(_ISO_TIME_PAT).match(val)
     if m:
         hh, mm, ss, frac, zf, sgn, tzh, tzm = m.groups()
         try:
@@ -476,12 +501,12 @@ def time_validation(val, key=None, formats=None, min_amount=None, max_amount=Non
 
 
 def _parse_timedelta_str(val):
-    m = _ISO_TD_RE.match(val)
+    m = _COMPILE_RE(_ISO_TD_PAT).match(val)
     if m and any(m.groups()[1:]):
         sgn, dd, hh, mm, ss = m.groups()
         td = timedelta(days=int(dd or 0), hours=int(hh or 0), minutes=int(mm or 0), seconds=float(ss or 0))
         return -td if sgn == '-' else td
-    m2 = _STR_TD_RE.match(val)
+    m2 = _COMPILE_RE(_STR_TD_PAT).match(val)
     if m2:
         sgn, dd, hh, mm, ss, frac = m2.groups()
         mi, si = int(mm), int(ss)
@@ -618,15 +643,16 @@ def tuple_validation(val, key=None, min_amount=None, max_amount=None, items=None
 def _is_valid_domain_host(host):
     if not host:
         return False
+    dom_re = _COMPILE_RE(_ASCII_DOMAIN_PAT)
     if host.isascii():
-        return _ASCII_DOMAIN_RE.match(host) is not None
+        return dom_re.match(host) is not None
     if host[0] == '.' or host[-1] == '.' or '..' in host:
         return False
     try:
         ascii_host = host.encode('idna').decode('ascii')
     except UnicodeError:
         return False
-    return _ASCII_DOMAIN_RE.match(ascii_host) is not None
+    return dom_re.match(ascii_host) is not None
 
 
 def email_item_validation(val, key, item):
@@ -636,10 +662,10 @@ def email_item_validation(val, key, item):
     cast = has_opts and bool(item.get('cast'))
     s = val.strip() if cast else val
     at_idx = s.find('@')
-    if len(s) > 254 or at_idx <= 0 or at_idx > 64 or s.find('@', at_idx + 1) != -1 or _CTL_WS_RE.search(s) is not None:
+    if len(s) > 254 or at_idx <= 0 or at_idx > 64 or s.find('@', at_idx + 1) != -1 or _COMPILE_RE(_CTL_WS_PAT).search(s) is not None:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": invalid email address')
     local, domain = s[:at_idx], s[at_idx + 1:]
-    if local[0] == '.' or local[-1] == '.' or '..' in local or not _EMAIL_LOCAL_RE.match(local) or not _is_valid_domain_host(domain):
+    if local[0] == '.' or local[-1] == '.' or '..' in local or not _COMPILE_RE(_EMAIL_LOCAL_PAT).match(local) or not _is_valid_domain_host(domain):
         raise Invalid(f'key: "{key}" contains invalid item "{val}": invalid email address')
     out = f'{local}@{domain.lower()}' if cast else s
     if has_opts:
@@ -652,6 +678,7 @@ def email_validation(val, key=None, min_length=None, max_length=None, regex=None
 
 
 def _is_valid_ipv6_str(s):
+    _ensure_ip()
     if '%' not in s:
         try:
             socket.inet_pton(socket.AF_INET6, s)
@@ -670,12 +697,12 @@ def _is_valid_url_host(host):
         return False
     if ':' in host:
         return _is_valid_ipv6_str(host)
-    return host == 'localhost' or _IPV4_STR_RE.match(host) is not None or _is_valid_domain_host(host)
+    return host == 'localhost' or _COMPILE_RE(_IPV4_STR_PAT).match(host) is not None or _is_valid_domain_host(host)
 
 
 def _scheme_allowed(scheme, allowed):
     if allowed == '*':
-        return _URI_SCHEME_RE.match(scheme) is not None
+        return _COMPILE_RE(_URI_SCHEME_PAT).match(scheme) is not None
     low = scheme.lower()
     for sc in allowed:
         if low == sc.lower():
@@ -684,11 +711,13 @@ def _scheme_allowed(scheme, allowed):
 
 
 def url_item_validation(val, key, item):
+    if urlsplit is None:
+        _ensure_url()
     if not isinstance(val, str):
         raise Invalid(f'key: "{key}" contains invalid item "{val}" with type "{type(val).__name__}": not of type url')
     has_opts = len(item) > 1
     s = val.strip() if (has_opts and item.get('cast')) else val
-    if not s or _CTL_WS_RE.search(s) is not None:
+    if not s or _COMPILE_RE(_CTL_WS_PAT).search(s) is not None:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": invalid URL')
     try:
         parts = urlsplit(s)
@@ -710,10 +739,10 @@ def url_validation(val, key=None, schemes=('http', 'https'), min_length=None, ma
 
 def _ip_str_fast(val, version):
     if version == 4:
-        return _IPV4_STR_RE.match(val) is not None
+        return _COMPILE_RE(_IPV4_STR_PAT).match(val) is not None
     if version == 6:
         return _is_valid_ipv6_str(val)
-    return _is_valid_ipv6_str(val) if ':' in val else (_IPV4_STR_RE.match(val) is not None)
+    return _is_valid_ipv6_str(val) if ':' in val else (_COMPILE_RE(_IPV4_STR_PAT).match(val) is not None)
 
 
 def _ip_parse_obj(val, key, version):
@@ -729,6 +758,7 @@ def _ip_parse_obj(val, key, version):
 
 
 def _ip_validate(val, key, version, cast):
+    _ensure_ip()
     if isinstance(val, (IPv4Address, IPv6Address)):
         if version is not None and val.version != version:
             raise Invalid(f'key: "{key}" contains invalid item "{val}": not an IPv{version} address')
@@ -752,7 +782,7 @@ def ip_validation(val, key=None, version=None, cast=None, *args, **kwargs):
 
 
 def ipv4_item_validation(val, key, item):
-    if type(val) is str and (item is None or len(item) == 1) and _IPV4_STR_RE.match(val) is not None:
+    if type(val) is str and (item is None or len(item) == 1) and _COMPILE_RE(_IPV4_STR_PAT).match(val) is not None:
         return val
     return _ip_validate(val, key, 4, bool(item and item.get('cast')))
 
@@ -772,6 +802,7 @@ def ipv6_validation(val, key=None, cast=None, *args, **kwargs):
 
 
 def path_item_validation(val, key, item):
+    _ensure_path()
     if isinstance(val, PurePath) and len(item) == 1:
         return val
     if item.get('cast') and isinstance(val, str):
