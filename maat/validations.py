@@ -70,6 +70,11 @@ def _match_regex(regex, val):
     return pat.match(val) is not None
 
 
+def _fullmatch_regex(regex, val):
+    pat = regex if isinstance(regex, re.Pattern) else _COMPILE_RE(regex)
+    return pat.fullmatch(val) is not None
+
+
 def _check_choices(val, key, choices):
     if choices is not None and val not in choices:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": not in valid choices {choices}')
@@ -85,12 +90,13 @@ def _check_str_bounds(val, key, item):
     regex = item.get('regex')
     if regex is not None and not _match_regex(regex, val):
         raise Invalid(f'key: "{key}" contains invalid item "{val}": does not adhere to regex rules {regex}')
+    full_regex = item.get('full_regex')
+    if full_regex is not None and not _fullmatch_regex(full_regex, val):
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": does not adhere to regex rules {full_regex}')
     _check_choices(val, key, item.get('choices'))
 
 
-def str_item_validation(val, key, item):
-    if type(val) is str and len(item) == 1:
-        return val
+def _coerce_str(val, key, item):
     if item.get('cast'):
         try:
             val = str(val)
@@ -98,23 +104,20 @@ def str_item_validation(val, key, item):
             raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type  to str')
     if not isinstance(val, str):
         raise Invalid(f'key: "{key}" contains invalid item "{val}" with type "{type(val).__name__}": not of type string')
-    min_length = item.get('min_length')
-    if min_length is not None and len(val) < min_length:
-        raise Invalid(f'key: "{key}" contains invalid item "{val}": less then minimal length of {min_length}')
-    max_length = item.get('max_length')
-    if max_length is not None and len(val) > max_length:
-        raise Invalid(f'key: "{key}" contains invalid item "{val}": more then maximal length of {max_length}')
-    regex = item.get('regex')
-    if regex is not None and not _match_regex(regex, val):
-        raise Invalid(f'key: "{key}" contains invalid item "{val}": does not adhere to regex rules {regex}')
-    choices = item.get('choices')
-    if choices is not None and val not in choices:
-        raise Invalid(f'key: "{key}" contains invalid item "{val}": not in valid choices {choices}')
     return val
 
 
-def str_validation(val, key=None, min_length=None, max_length=None, regex=None, choices=None, cast=None, *args, **kwargs):
-    return str_item_validation(val, key, {'min_length': min_length, 'max_length': max_length, 'regex': regex, 'choices': choices, 'cast': cast})
+def str_item_validation(val, key, item):
+    if type(val) is not str:
+        val = _coerce_str(val, key, item)
+    elif len(item) == 1:
+        return val
+    _check_str_bounds(val, key, item)
+    return val
+
+
+def str_validation(val, key=None, min_length=None, max_length=None, regex=None, choices=None, cast=None, full_regex=None, *args, **kwargs):
+    return str_item_validation(val, key, {'min_length': min_length, 'max_length': max_length, 'regex': regex, 'full_regex': full_regex, 'choices': choices, 'cast': cast})
 
 
 def _check_exclusive_bounds(val, key, gt, lt):
@@ -141,22 +144,30 @@ def _check_bounds(val, key, item, label):
         _check_exclusive_bounds(val, key, gt, lt)
 
 
-def int_item_validation(val, key, item):
-    if type(val) is int and len(item) == 1:
-        return val
+def _coerce_int(val, key, item):
+    if isinstance(val, bool):
+        raise Invalid(f'key: "{key}" contains invalid item "{val}" with type "bool": not of type int')
     if item.get('cast'):
         try:
-            val = int(val)
+            return int(val)
         except (ValueError, TypeError, OverflowError):
             raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type "{val}" to integer')
     if not isinstance(val, int):
         raise Invalid(f'key: "{key}" contains invalid item "{val}" with type "{type(val).__name__}": not of type int')
+    return val
+
+
+def int_item_validation(val, key, item):
+    if type(val) is not int:
+        val = _coerce_int(val, key, item)
+    elif len(item) == 1:
+        return val
     min_amount = item.get('min_amount')
     if min_amount is not None and val < min_amount:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": integer is less then {min_amount}')
     max_amount = item.get('max_amount')
     if max_amount is not None and val > max_amount:
-        raise Invalid(f'key: "{key}" contains invalid item "{val}": integer is less then {max_amount}')
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": integer is more then {max_amount}')
     gt, lt = item.get('gt'), item.get('lt')
     if gt is not None or lt is not None:
         _check_exclusive_bounds(val, key, gt, lt)
@@ -167,9 +178,7 @@ def int_validation(val, key=None, min_amount=None, max_amount=None, cast=None, g
     return int_item_validation(val, key, {'min_amount': min_amount, 'max_amount': max_amount, 'cast': cast, 'gt': gt, 'lt': lt})
 
 
-def float_item_validation(val, key, item):
-    if type(val) is float and not math.isnan(val) and len(item) == 1:
-        return val
+def _coerce_float(val, key, item):
     if item.get('cast'):
         try:
             val = float(val)
@@ -177,12 +186,21 @@ def float_item_validation(val, key, item):
             raise Invalid(f'key: "{key}" contains invalid item "{type(val).__name__}": unable to convert from type "{val}" to float')
     if not isinstance(val, float) or math.isnan(val):
         raise Invalid(f'key: "{key}" contains invalid item "{val}" with type "{type(val).__name__}": not of type float')
+    return val
+
+
+def float_item_validation(val, key, item):
+    if type(val) is float and not math.isnan(val):
+        if len(item) == 1:
+            return val
+    else:
+        val = _coerce_float(val, key, item)
     min_amount = item.get('min_amount')
     if min_amount is not None and val < min_amount:
         raise Invalid(f'key: "{key}" contains invalid item "{val}": float is less then {min_amount}')
     max_amount = item.get('max_amount')
     if max_amount is not None and val > max_amount:
-        raise Invalid(f'key: "{key}" contains invalid item "{val}": float is less then {max_amount}')
+        raise Invalid(f'key: "{key}" contains invalid item "{val}": float is more then {max_amount}')
     gt, lt = item.get('gt'), item.get('lt')
     if gt is not None or lt is not None:
         _check_exclusive_bounds(val, key, gt, lt)
@@ -673,8 +691,8 @@ def email_item_validation(val, key, item):
     return out
 
 
-def email_validation(val, key=None, min_length=None, max_length=None, regex=None, choices=None, cast=None, *args, **kwargs):
-    return email_item_validation(val, key, {'min_length': min_length, 'max_length': max_length, 'regex': regex, 'choices': choices, 'cast': cast})
+def email_validation(val, key=None, min_length=None, max_length=None, regex=None, choices=None, cast=None, full_regex=None, *args, **kwargs):
+    return email_item_validation(val, key, {'min_length': min_length, 'max_length': max_length, 'regex': regex, 'full_regex': full_regex, 'choices': choices, 'cast': cast})
 
 
 def _is_valid_ipv6_str(s):
@@ -733,8 +751,8 @@ def url_item_validation(val, key, item):
     return s
 
 
-def url_validation(val, key=None, schemes=('http', 'https'), min_length=None, max_length=None, regex=None, choices=None, cast=None, *args, **kwargs):
-    return url_item_validation(val, key, {'schemes': schemes, 'min_length': min_length, 'max_length': max_length, 'regex': regex, 'choices': choices, 'cast': cast})
+def url_validation(val, key=None, schemes=('http', 'https'), min_length=None, max_length=None, regex=None, choices=None, cast=None, full_regex=None, *args, **kwargs):
+    return url_item_validation(val, key, {'schemes': schemes, 'min_length': min_length, 'max_length': max_length, 'regex': regex, 'full_regex': full_regex, 'choices': choices, 'cast': cast})
 
 
 def _ip_str_fast(val, version):

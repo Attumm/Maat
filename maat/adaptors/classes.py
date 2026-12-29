@@ -52,7 +52,7 @@ _FIELD_OPTION_KEYS = {
     'optional', 'nullable', 'default', 'empty_list',
     'transform', 'pre_transform', 'skip_failed', 'list_dicts',
 }
-_VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'choices', 'cast', 'key_regex'}
+_VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'full_regex', 'choices', 'cast', 'key_regex'}
 _BASE_CONSTRAINT_KEYS = _FIELD_OPTION_KEYS | _VALIDATOR_KWARGS
 
 _CACHE: 'weakref.WeakKeyDictionary[type, ClassAdaptor[Any]]' = weakref.WeakKeyDictionary()
@@ -80,25 +80,10 @@ _DELETED_DEFAULT = _DeletedDefault()
 
 
 def _copy_tree(root, materialize=False):
+    if materialize and isinstance(root, _FactorySentinel):
+        return root.factory()
     if isinstance(root, dict):
-        out = {}
-        stack = [(root, out)]
-        while stack:
-            src, dst = stack.pop()
-            for k, v in src.items():
-                if materialize and isinstance(v, _FactorySentinel):
-                    v = v.factory()
-                if isinstance(v, dict):
-                    child = {}
-                    dst[k] = child
-                    stack.append((v, child))
-                elif isinstance(v, list):
-                    dst[k] = [_copy_tree(x, materialize) for x in v]
-                elif isinstance(v, set):
-                    dst[k] = {_copy_tree(x, materialize) for x in v}
-                else:
-                    dst[k] = v
-        return out
+        return {k: _copy_tree(v, materialize) for k, v in root.items()}
     if isinstance(root, list):
         return [_copy_tree(x, materialize) for x in root]
     if isinstance(root, set):
@@ -531,8 +516,6 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
         if ref_info is not None:
             kind, sub_cls = ref_info
             sub_ad = adaptors[sub_cls]
-            if kind == 'aso' and sub_ad._has_transforms:
-                raise TypeError(f'Transforms are not supported inside Dict[str, {sub_cls.__name__}] (aso_array)')
             sub_cd = sub_ad.counter_dict
             spec['nested'] = _copy_tree(sub_cd) if id(sub_cd) in used_nested_dicts else sub_cd
             used_nested_dicts.add(id(sub_cd))
@@ -540,7 +523,7 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
             has_transforms = has_transforms or sub_ad._has_transforms
             has_mut_defaults = has_mut_defaults or sub_ad._has_mutable_defaults
         _merge_field_val_info(spec, val_info)
-        if 'default' in spec and isinstance(spec['default'], (dict, list, set, _FactorySentinel)):
+        if 'default' in spec and isinstance(spec['default'], _FactorySentinel):
             mut_defaults.append((name, spec['default']))
             has_mut_defaults = True
         has_transforms = has_transforms or bool(_TRANSFORM_KEYS & spec.keys())
@@ -578,8 +561,6 @@ def _detach_mutable_defaults(adaptor, root_dict):
             val = cur.get(key)
             if isinstance(val, _FactorySentinel):
                 cur[key] = val.factory()
-            elif val is cdict[key]['default']:
-                cur[key] = _copy_tree(val)
         for key, kind, sub_ad in ad._nested:
             if sub_ad._has_mutable_defaults:
                 _enqueue_nested_defaults(cur, cdict, key, kind, sub_ad, stack)
