@@ -541,7 +541,7 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
             has_transforms = has_transforms or sub_ad._has_transforms
             has_mut_defaults = has_mut_defaults or sub_ad._has_mutable_defaults
         _merge_field_val_info(spec, val_info)
-        if 'default' in spec and isinstance(spec['default'], _FactorySentinel):
+        if 'default' in spec and isinstance(spec['default'], (dict, list, set, _FactorySentinel)):
             mut_defaults.append((name, spec['default']))
             has_mut_defaults = True
         has_transforms = has_transforms or bool(_TRANSFORM_KEYS & spec.keys())
@@ -579,6 +579,8 @@ def _detach_mutable_defaults(adaptor, root_dict):
             val = cur.get(key)
             if isinstance(val, _FactorySentinel):
                 cur[key] = val.factory()
+            elif val is cdict[key]['default']:
+                cur[key] = _copy_tree(val)
         for key, kind, sub_ad in ad._nested:
             if sub_ad._has_mutable_defaults:
                 _enqueue_nested_defaults(cur, cdict, key, kind, sub_ad, stack)
