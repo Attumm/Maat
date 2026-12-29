@@ -308,14 +308,21 @@ class TestClassAdaptor(unittest.TestCase):
 
                     ClassAdaptor(BadListModel)
 
-        # 2. Dict[str, int] / Dict[int, Address] / Dict[int, Any] must raise TypeError (only dict / Dict / Dict[str, Any] / Dict[str, NestedClass] allowed)
-        for bad_dict_tp in (Dict[str, int], Dict[int, Address], Dict[int, Any], Dict[str, Optional[Address]]):
+        # 2. Dict[int, Address] / Dict[int, Any] / Dict[str, Optional[Address]] must raise TypeError, while Dict[str, int] scalar maps are supported
+        for bad_dict_tp in (Dict[int, Address], Dict[int, Any], Dict[str, Optional[Address]]):
             with self.subTest(bad_dict_tp=bad_dict_tp):
                 with self.assertRaises(TypeError):
                     class BadDictModel:
                         d: bad_dict_tp
 
                     ClassAdaptor(BadDictModel)
+
+        class ScalarMapModel:
+            scores: Dict[str, int]
+
+        self.assertEqual(ClassAdaptor(ScalarMapModel).validate({'scores': {'alice': 10}}), {'scores': {'alice': 10}})
+        with self.assertRaises(Invalid):
+            ClassAdaptor(ScalarMapModel).validate({'scores': {'alice': 'bad'}})
 
         # Valid bare dict / Dict / Dict[str, Any] are accepted
         class ValidBareDicts:
@@ -376,11 +383,19 @@ class TestClassAdaptor(unittest.TestCase):
         self.assertEqual(inst.x, 5)
 
     def test_unsupported_annotations_and_nested_transforms_unwrapping(self):
-        with self.assertRaises(TypeError):
-            class BadUnion:
-                x: Union[int, str]
+        class ScalarUnionModel:
+            x: Union[int, str]
 
-            ClassAdaptor(BadUnion)
+        self.assertEqual(ClassAdaptor(ScalarUnionModel).validate({'x': 7}), {'x': 7})
+        self.assertEqual(ClassAdaptor(ScalarUnionModel).validate({'x': 'ok'}), {'x': 'ok'})
+        with self.assertRaises(Invalid):
+            ClassAdaptor(ScalarUnionModel).validate({'x': 1.5})
+
+        with self.assertRaises(TypeError):
+            class BadNestedUnion:
+                x: Union[Address, int]
+
+            ClassAdaptor(BadNestedUnion)
 
         with self.assertRaises(TypeError):
             class BadComplex:

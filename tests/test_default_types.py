@@ -947,6 +947,92 @@ class TestDefaultTypesInAdaptors(unittest.TestCase):
         self.assertEqual((rnf.one.tokens, rnf.many[0].tokens, rnf.by_k['k'].tokens), (['tok'], ['tok'], ['tok']))
         self.assertIsNone(to_instance({}, RootWithNestedFactories).one)
 
+    def test_dict_scalar_maps_and_smart_union_across_core_and_class_adaptor(self):
+        from maat import dict_validation, union_validation
+
+        # 1. Core dict scalar maps (keys & values validation, nullable values, cast=True)
+        map_schema = {
+            'counts': {'type': 'dict', 'keys': {'type': 'str', 'min_length': 1}, 'values': {'type': 'int', 'min_amount': 0}},
+            'opt_map': {'type': 'dict', 'values': {'type': 'int', 'nullable': True}, 'optional': True},
+            'cast_map': {'type': 'dict', 'values': {'type': 'int', 'cast': True}, 'optional': True},
+        }
+        self.assertEqual(
+            validate({'counts': {'a': 1, 'b': 0}, 'opt_map': {'k': None, 'm': 3}, 'cast_map': {'x': '9'}}, map_schema),
+            {'counts': {'a': 1, 'b': 0}, 'opt_map': {'k': None, 'm': 3}, 'cast_map': {'x': 9}},
+        )
+        for bad_map in (
+            {'counts': {'': 1}},
+            {'counts': {123: 1}},
+            {'counts': {'a': -1}},
+            {'counts': {'a': True}},
+        ):
+            with self.assertRaises(Invalid):
+                validate(bad_map, map_schema)
+        self.assertEqual(dict_validation({'a': '7'}, keys={'type': 'str'}, values={'type': 'int', 'cast': True}), {'a': 7})
+
+        # 2. Core smart union (2-pass Pydantic-style: exact match before coercion)
+        smart_u = {'v': {'type': 'union', 'cast': True, 'any_of': ({'type': 'bool'}, {'type': 'int'}, {'type': 'str', 'min_length': 2})}}
+        self.assertIs(validate({'v': True}, smart_u)['v'], True)
+        self.assertEqual(validate({'v': 1}, smart_u)['v'], 1)
+        self.assertIsNot(validate({'v': 1}, smart_u)['v'], True)
+        self.assertEqual(validate({'v': '42'}, smart_u)['v'], '42')
+        self.assertIs(validate({'v': 'y'}, smart_u)['v'], True)
+        self.assertEqual(validate({'v': '7'}, smart_u)['v'], 7)
+        with self.assertRaises(Invalid):
+            validate({'v': []}, smart_u)
+        with self.assertRaises(Invalid):
+            union_validation(1, any_of=())
+        self.assertEqual(
+            union_validation(None, any_of=({'type': 'int', 'nullable': True}, {'type': 'str'})),
+            None,
+        )
+        # Branch-level cast=True still runs strict Pass 1 before Pass 2 coercion
+        branch_cast_u = {'v': {'type': 'union', 'any_of': ({'type': 'int', 'cast': True}, {'type': 'str'})}}
+        self.assertEqual(validate({'v': '42'}, branch_cast_u)['v'], '42')
+        self.assertEqual(
+            union_validation('42', any_of=({'type': 'int', 'cast': True}, {'type': 'bool'})),
+            42,
+        )
+
+        # 3. ClassAdaptor unification: Dict[str, T], Dict[str, Optional[T]], Union[A, B], Optional[Union[A, B]], List[Union[A, B]], Dict[str, Union[A, B]]
+        @dataclasses.dataclass
+        class UnifiedPayload:
+            metrics: typing.Dict[str, float]
+            nullable_scores: typing.Dict[str, Optional[int]]
+            id_or_slug: typing.Union[int, str]
+            opt_flag_or_count: Optional[typing.Union[bool, int]] = None
+            mixed_items: typing.List[typing.Union[int, str]] = dataclasses.field(default_factory=list)
+            env: typing.Dict[str, typing.Union[int, bool, str]] = dataclasses.field(default_factory=dict)
+
+        up = to_instance(
+            {
+                'metrics': {'p99': 1.25},
+                'nullable_scores': {'a': 10, 'b': None},
+                'id_or_slug': 'alpha',
+                'opt_flag_or_count': True,
+                'mixed_items': [1, 'two', 3],
+                'env': {'PORT': 8080, 'DEBUG': False, 'HOST': '0.0.0.0'},
+            },
+            UnifiedPayload,
+        )
+        self.assertEqual(up.metrics, {'p99': 1.25})
+        self.assertEqual(up.nullable_scores, {'a': 10, 'b': None})
+        self.assertEqual(up.id_or_slug, 'alpha')
+        self.assertIs(up.opt_flag_or_count, True)
+        self.assertEqual(up.mixed_items, [1, 'two', 3])
+        self.assertIs(up.env['DEBUG'], False)
+        self.assertEqual(up.env['PORT'], 8080)
+
+        for bad_up in (
+            {'metrics': {'p99': 'bad'}, 'nullable_scores': {}, 'id_or_slug': 1},
+            {'metrics': {}, 'nullable_scores': {'a': 'bad'}, 'id_or_slug': 1},
+            {'metrics': {}, 'nullable_scores': {}, 'id_or_slug': [1]},
+            {'metrics': {}, 'nullable_scores': {}, 'id_or_slug': 1, 'mixed_items': [1.5]},
+            {'metrics': {}, 'nullable_scores': {}, 'id_or_slug': 1, 'env': {'X': [1]}},
+        ):
+            with self.assertRaises(Invalid):
+                validate_class(bad_up, UnifiedPayload)
+
 
 if __name__ == '__main__':
     unittest.main()
