@@ -1,4 +1,4 @@
-from .maat import collect_all_errors, scale, validate  # noqa
+from .maat import scale, validate  # noqa
 from .exceptions import Invalid
 
 from .validations import (
@@ -38,6 +38,8 @@ from .version import VERSION as version
 EmailStr = Email
 AnyUrl = Url
 
+_ERROR_COLLECTION_EXPORTS = frozenset({'collect_all_errors'})
+
 _EXTRA_EXPORTS = frozenset({'protected'})
 
 _CLASS_ADAPTOR_EXPORTS = frozenset({
@@ -67,6 +69,11 @@ _PYDANTIC_ADAPTOR_EXPORTS = frozenset({
 
 
 def __getattr__(name):
+    if name in _ERROR_COLLECTION_EXPORTS:
+        from . import error_collection as _ec_mod
+        val = getattr(_ec_mod, name)
+        globals()[name] = val
+        return val
     if name in _EXTRA_EXPORTS:
         from . import extras as _ext_mod
         val = getattr(_ext_mod, name)

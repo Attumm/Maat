@@ -1217,6 +1217,34 @@ class TestPydanticAdapter(unittest.TestCase):
         )
         self.assertEqual(tsm.u, u_val)
 
+    def test_error_collection_module_lazy_extraction(self):
+        import os
+        import subprocess
+        import maat.maat as maat_core
+        from maat.error_collection import collect_all_errors as ec_collect, scale_all_errors, validate_all_errors
+
+        self.assertFalse(hasattr(maat_core, '_run_all_dict'))
+        self.assertFalse(hasattr(maat_core, '_eval_all_list'))
+        self.assertIs(collect_all_errors, ec_collect)
+        self.assertEqual(validate_all_errors({'x': 1}, {'x': {'type': 'int'}}), {'x': 1})
+        self.assertEqual(scale_all_errors({'x': 1}, {'x': {'type': 'int'}}), {'x': 1})
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ, PYTHONPATH=repo_root)
+        probe = (
+            "import json, sys; from maat import validate, scale; "
+            "assert validate({'x': 1}, {'x': {'type': 'int'}}) == {'x': 1}; "
+            "assert scale({'x': 1}, {'x': {'type': 'int'}}) == {'x': 1}; "
+            "loaded_before = 'maat.error_collection' in sys.modules; "
+            "from maat import collect_all_errors as cae; "
+            "loaded_after = 'maat.error_collection' in sys.modules; "
+            "assert cae({'x': 'bad'}, {'x': {'type': 'int'}})[0]['loc'] == ('x',); "
+            "print(json.dumps({'before': loaded_before, 'after': loaded_after}))"
+        )
+        res = json.loads(subprocess.check_output([sys.executable, '-c', probe], env=env, text=True))
+        self.assertFalse(res['before'])
+        self.assertTrue(res['after'])
+
 
 if __name__ == '__main__':
     unittest.main()
