@@ -48,6 +48,17 @@ def find_missing_keys(input_dict, counter_dict):
         raise Invalid(f"{input_dict} not a dictionary but is of type {type(input_dict).__name__}")
 
 
+_MUTABLE_DEFAULT_TYPES = (list, dict, set)
+
+
+def _clone_default(val):
+    if isinstance(val, list):
+        return [_clone_default(x) if isinstance(x, _MUTABLE_DEFAULT_TYPES) else x for x in val]
+    if isinstance(val, dict):
+        return {k: (_clone_default(v) if isinstance(v, _MUTABLE_DEFAULT_TYPES) else v) for k, v in val.items()}
+    return {_clone_default(x) if isinstance(x, _MUTABLE_DEFAULT_TYPES) else x for x in val}
+
+
 def _scale(input_dict, counter_dict):  # noqa:C901
 
     if not keys_equality(input_dict, counter_dict):
@@ -59,7 +70,8 @@ def _scale(input_dict, counter_dict):  # noqa:C901
             val = input_dict[key]
         except KeyError:
             if DEFAULT in item:
-                validated_items[key] = item[DEFAULT]
+                d = item[DEFAULT]
+                validated_items[key] = _clone_default(d) if isinstance(d, _MUTABLE_DEFAULT_TYPES) else d
                 continue
             elif item.get(OPTIONAL):
                 continue
@@ -125,7 +137,7 @@ def _scale(input_dict, counter_dict):  # noqa:C901
                 if nested_key not in validated_items[key]:
                     validated_items[key][nested_key] = {}
 
-                validated_items[key][nested_key] = _validate(nested_val, counter_dict[key][NESTED])
+                validated_items[key][nested_key] = _scale(nested_val, counter_dict[key][NESTED])
 
         else:
             raise Invalid(f"type {type_} can't handle nested structures, use {TYPEASOARR}, {TYPELISTDICTS}, {TYPEDICT} instead")
@@ -144,7 +156,8 @@ def _validate(input_dict, counter_dict):  # noqa:C901
             val = input_dict[key]
         except KeyError:
             if DEFAULT in item:
-                validated_items[key] = item[DEFAULT]
+                d = item[DEFAULT]
+                validated_items[key] = _clone_default(d) if isinstance(d, _MUTABLE_DEFAULT_TYPES) else d
                 continue
             elif item.get(OPTIONAL):
                 continue
@@ -278,7 +291,7 @@ def _eval_all_nested(key, val, item, validation_func, pre_fn, post_fn, use_trans
         validated_items[key] = _eval_all_list_dicts(val, item, pre_fn, post_fn, use_transforms, loc, errors)
     else:
         validated_items[key] = {
-            nk: _run_all_dict(nv, item[NESTED], False, (*loc, nk), errors)
+            nk: _run_all_dict(nv, item[NESTED], use_transforms, (*loc, nk), errors)
             for nk, nv in val.items()
         }
 
@@ -304,7 +317,8 @@ def _eval_all_single_key(key, item, input_dict, use_transforms, prefix, validate
     loc = (*prefix, key)
     if key not in input_dict:
         if DEFAULT in item:
-            validated_items[key] = item[DEFAULT]
+            d = item[DEFAULT]
+            validated_items[key] = _clone_default(d) if isinstance(d, _MUTABLE_DEFAULT_TYPES) else d
         elif not item.get(OPTIONAL):
             errors.append({"loc": loc, "msg": f'key:"{key}" is not set'})
         return

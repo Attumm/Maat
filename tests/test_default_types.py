@@ -842,6 +842,111 @@ class TestDefaultTypesInAdaptors(unittest.TestCase):
             with self.assertRaises(Invalid):
                 ipv6_validation('not_v6%eth0')
 
+    def test_core_sharp_edges_bool_aso_scale_mutable_defaults_full_regex_and_typos(self):
+        import re
+        from maat import int_validation, float_validation, registered_transformation, scale, str_validation
+
+        # 1. Core int rejects bool in all modes (bare, bounded, cast=True)
+        for bool_v in (True, False):
+            with self.assertRaises(Invalid):
+                validate({'n': bool_v}, {'n': {'type': 'int'}})
+            with self.assertRaises(Invalid):
+                validate({'n': bool_v}, {'n': {'type': 'int', 'min_amount': 0, 'max_amount': 5}})
+            with self.assertRaises(Invalid):
+                int_validation(bool_v, cast=True)
+        self.assertEqual(int_validation('42', cast=True), 42)
+        self.assertEqual(validate({'n': 1}, {'n': {'type': 'int', 'min_amount': 0}}), {'n': 1})
+
+        class IntCode(enum.IntEnum):
+            OK = 200
+
+        self.assertEqual(int_validation(IntCode.OK), 200)
+
+        # 2. scale() on aso_array recursively applies transforms (both fail-fast and handle_all_errors=True)
+        registered_transformation['up_test'] = str.upper
+        try:
+            aso_sc = {
+                'by_id': {
+                    'type': 'aso_array',
+                    'nested': {'name': {'type': 'str', 'transform': 'up_test'}},
+                },
+            }
+            self.assertEqual(
+                validate({'by_id': {'a': {'name': 'alice'}}}, aso_sc),
+                {'by_id': {'a': {'name': 'alice'}}},
+            )
+            self.assertEqual(
+                scale({'by_id': {'a': {'name': 'alice'}, 'b': {'name': 'bob'}}}, aso_sc),
+                {'by_id': {'a': {'name': 'ALICE'}, 'b': {'name': 'BOB'}}},
+            )
+            self.assertEqual(
+                scale({'by_id': {'a': {'name': 'alice'}}}, aso_sc, handle_all_errors=True),
+                {'by_id': {'a': {'name': 'ALICE'}}},
+            )
+        finally:
+            registered_transformation.pop('up_test', None)
+
+        # 3. Mutable defaults (list / dict / set) are cloned in raw validate() and scale()
+        mut_schema = {
+            'tags': {'type': 'list', 'default': ['a']},
+            'meta': {'type': 'dict', 'default': {'nested': [1]}},
+            'roles': {'type': 'set', 'default': {'viewer'}},
+            'count': {'type': 'int', 'default': 5},
+        }
+        r1 = validate({}, mut_schema)
+        r1['tags'].append('mutated')
+        r1['meta']['nested'].append(99)
+        r1['roles'].add('admin')
+        r2 = scale({}, mut_schema)
+        self.assertEqual(r2, {'tags': ['a'], 'meta': {'nested': [1]}, 'roles': {'viewer'}, 'count': 5})
+        r2['tags'].append('mutated2')
+        r3 = validate({}, mut_schema, handle_all_errors=True)
+        self.assertEqual(r3, {'tags': ['a'], 'meta': {'nested': [1]}, 'roles': {'viewer'}, 'count': 5})
+
+        # 4. full_regex enforces fullmatch across str, email, url, and ClassAdaptor
+        self.assertEqual(str_validation('12345', full_regex=r'\d+'), '12345')
+        self.assertEqual(str_validation('12345', full_regex=re.compile(r'\d+')), '12345')
+        with self.assertRaises(Invalid):
+            str_validation('123abc', full_regex=r'\d+')
+        self.assertEqual(
+            validate({'code': 'AB-12'}, {'code': {'type': 'str', 'full_regex': r'[A-Z]{2}-\d{2}'}}),
+            {'code': 'AB-12'},
+        )
+        with self.assertRaises(Invalid):
+            validate({'code': 'AB-12-extra'}, {'code': {'type': 'str', 'full_regex': r'[A-Z]{2}-\d{2}'}})
+        with self.assertRaises(Invalid):
+            email_validation('ops@example.com', full_regex=r'admin@example\.com')
+        with self.assertRaises(Invalid):
+            url_validation('https://example.com/v1/extra', full_regex=r'https://example\.com/v1')
+
+        class FullRegexRecord:
+            pin: str = {'full_regex': r'\d{4}'}
+
+        self.assertEqual(validate_class({'pin': '0420'}, FullRegexRecord), {'pin': '0420'})
+        with self.assertRaises(Invalid):
+            validate_class({'pin': '042099'}, FullRegexRecord)
+
+        # 5. max_amount error messages report "more then" instead of "less then"
+        with self.assertRaisesRegex(Invalid, 'integer is more then 10'):
+            int_validation(15, key='age', max_amount=10)
+        with self.assertRaisesRegex(Invalid, r'float is more then 5\.5'):
+            float_validation(7.2, key='score', max_amount=5.5)
+
+        # 6. Custom default_factory inside nested single / list / aso_array dataclasses materializes cleanly
+        @dataclasses.dataclass
+        class LeafWithFactory:
+            tokens: typing.List[str] = dataclasses.field(default_factory=lambda: ['tok'])
+
+        @dataclasses.dataclass
+        class RootWithNestedFactories:
+            one: Optional[LeafWithFactory] = None
+            many: typing.List[LeafWithFactory] = dataclasses.field(default_factory=list)
+            by_k: typing.Dict[str, LeafWithFactory] = dataclasses.field(default_factory=dict)
+
+        rnf = to_instance({'one': {}, 'many': [{}], 'by_k': {'k': {}}}, RootWithNestedFactories)
+        self.assertEqual((rnf.one.tokens, rnf.many[0].tokens, rnf.by_k['k'].tokens), (['tok'], ['tok'], ['tok']))
+        self.assertIsNone(to_instance({}, RootWithNestedFactories).one)
+
 
 if __name__ == '__main__':
     unittest.main()

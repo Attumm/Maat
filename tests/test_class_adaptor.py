@@ -330,17 +330,17 @@ class TestClassAdaptor(unittest.TestCase):
         self.assertEqual(valid_ad.counter_dict['c'], {'type': 'dict', 'optional': True})
         self.assertEqual(valid_ad.counter_dict['raw_list'], {'type': 'list', 'optional': True})
 
-        # 3. aso_array (Dict[str, NestedClass]) must reject nested classes with transforms (maat.scale calls validate on aso_array)
+        # 3. aso_array (Dict[str, NestedClass]) supports nested classes with transforms in scale_class / to_instance
         registered_transformation['upper_city'] = lambda s: s.upper()
         try:
             class TransformedCity:
                 city: str = {'transform': 'upper_city'}
 
-            with self.assertRaises(TypeError):
-                class BadAsoTransform:
-                    by_code: Dict[str, TransformedCity]
+            class AsoTransformBox:
+                by_code: Dict[str, TransformedCity]
 
-                ClassAdaptor(BadAsoTransform)
+            inst_aso = ClassAdaptor(AsoTransformBox).to_instance({'by_code': {'nl': {'city': 'amsterdam'}}})
+            self.assertEqual(inst_aso.by_code['nl'].city, 'AMSTERDAM')
         finally:
             registered_transformation.pop('upper_city', None)
 
