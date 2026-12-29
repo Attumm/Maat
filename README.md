@@ -1018,3 +1018,41 @@ trafaret | `2.1.1` | 11.5x slower | 46.2μs
 schematics | `2.1.1` | 46.3x slower | 186.7μs
 django-rest-framework | `3.18.3` | 46.4x slower | 187.1μs
 cerberus | `1.3.8` | 97.2x slower | 391.8μs
+
+### Startup Cost and One-Shot Process Benchmark
+
+End-to-end fresh OS process startup cost (`Startup`: module import and one-time schema compilation), single-pass validation time (`Validate`), hardware CPU instructions retired, kernel syscalls (`unix+mach`), and peak physical memory footprint from [`benchmarks/startup_cost.py`](https://github.com/Attumm/Maat/blob/main/benchmarks/startup_cost.py) on Apple M4:
+
+#### Python 3.12
+
+Size | Validator | Total Wall (ms) | Startup (ms) | Validate (ms) | Instructions (M) | Syscalls (unix+mach) | Peak Mem (MiB)
+--- | --- | --- | --- | --- | --- | --- | ---
+`1KB` | `maat_dict` | 60.1 ms | 2.6 ms | 0.02 ms | 323.6 M | 2,454 (2070+384) | 18.8 MiB
+`1KB` | `maat_class` | 75.0 ms | 12.6 ms | 0.02 ms | 401.0 M | 2,703 (2302+401) | 21.5 MiB
+`1KB` | `maat_pydantic` | 67.3 ms | 13.8 ms | 0.22 ms | 424.2 M | 2,849 (2447+402) | 21.9 MiB
+`1KB` | `pydantic_v2` | 120.9 ms | 64.6 ms | 0.04 ms | 854.1 M | 4,519 (4035+484) | 33.2 MiB
+`100KB` | `maat_dict` | 51.7 ms | 2.3 ms | 0.30 ms | 332.6 M | 2,451 (2070+381) | 19.3 MiB
+`100KB` | `maat_class` | 59.9 ms | 10.2 ms | 0.27 ms | 394.8 M | 2,683 (2302+381) | 21.0 MiB
+`100KB` | `maat_pydantic` | 61.8 ms | 13.0 ms | 0.50 ms | 418.0 M | 2,833 (2447+386) | 22.0 MiB
+`100KB` | `pydantic_v2` | 111.8 ms | 59.5 ms | 0.20 ms | 840.5 M | 4,516 (4035+481) | 33.6 MiB
+`1MB` | `maat_dict` | 52.5 ms | 2.0 ms | 2.94 ms | 398.9 M | 2,447 (2071+376) | 22.4 MiB
+`1MB` | `maat_class` | 59.8 ms | 9.5 ms | 2.41 ms | 462.3 M | 2,688 (2303+385) | 24.7 MiB
+`1MB` | `maat_pydantic` | 67.2 ms | 12.7 ms | 3.51 ms | 492.7 M | 2,832 (2448+384) | 25.7 MiB
+`1MB` | `pydantic_v2` | 114.8 ms | 58.5 ms | 1.43 ms | 885.6 M | 4,515 (4037+478) | 37.8 MiB
+
+#### PyPy 3.11 (PyPy 7.3.19)
+
+Size | Validator | Total Wall (ms) | Startup (ms) | Validate (ms) | Instructions (M) | Syscalls (unix+mach) | Peak Mem (MiB)
+--- | --- | --- | --- | --- | --- | --- | ---
+`1KB` | `maat_dict` | 123.9 ms | 2.3 ms | 0.04 ms | 611.2 M | 2,734 (2520+214) | 44.5 MiB
+`1KB` | `maat_class` | 127.9 ms | 13.3 ms | 0.04 ms | 704.2 M | 2,971 (2756+212) | 48.0 MiB
+`1KB` | `maat_pydantic` | 135.2 ms | 21.9 ms | 0.83 ms | 765.9 M | 3,153 (2943+210) | 49.0 MiB
+`1KB` | `pydantic_v2` | 309.9 ms | 202.7 ms | 0.18 ms | 1,459.4 M | 4,920 (4688+232) | 61.9 MiB
+`100KB` | `maat_dict` | 104.7 ms | 2.6 ms | 1.20 ms | 629.5 M | 2,734 (2520+214) | 45.0 MiB
+`100KB` | `maat_class` | 117.5 ms | 16.2 ms | 1.18 ms | 723.4 M | 2,972 (2756+216) | 48.3 MiB
+`100KB` | `maat_pydantic` | 111.7 ms | 25.2 ms | 1.77 ms | 785.4 M | 3,158 (2943+215) | 49.3 MiB
+`100KB` | `pydantic_v2` | 213.1 ms | 129.5 ms | 1.88 ms | 1,478.2 M | 4,917 (4688+229) | 62.0 MiB
+`1MB` | `maat_dict` | 93.4 ms | 2.4 ms | 14.09 ms | 806.6 M | 2,729 (2520+209) | 49.8 MiB
+`1MB` | `maat_class` | 95.7 ms | 12.6 ms | 13.33 ms | 888.9 M | 2,960 (2756+204) | 51.6 MiB
+`1MB` | `maat_pydantic` | 107.1 ms | 19.0 ms | 16.80 ms | 993.7 M | 3,159 (2943+216) | 54.3 MiB
+`1MB` | `pydantic_v2` | 192.0 ms | 103.9 ms | 12.49 ms | 1,645.2 M | 4,916 (4688+227) | 69.3 MiB
