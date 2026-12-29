@@ -77,6 +77,12 @@ def model_validator(*, mode='after'):
 
 
 class PydanticAdapter(Generic[T]):
+    _cls_ref: Any
+    _cls_name: str
+    _extra_mode: str
+    _model_fields: Dict[str, Any]
+    _standalone: Any
+
     def __new__(adapter_cls, tp):
         return new_pa_instance(adapter_cls, tp)
 
@@ -159,7 +165,7 @@ class BaseModel:
     model_config: ClassVar[Dict[str, Any]] = {}
     model_computed_fields: ClassVar[Dict[str, Any]] = {}
     model_fields: ClassVar[Any] = _ModelFieldsDesc()
-    __hash__ = None
+    __hash__ = None  # type: ignore[assignment]
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)

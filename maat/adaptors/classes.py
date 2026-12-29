@@ -29,7 +29,7 @@ _TYPE_NAMES = {
 }
 _BUILTIN_NON_LIST_TYPES = {
     'int', 'str', 'float', 'bool', 'bytes', 'uuid', 'decimal', 'datetime', 'date', 'time', 'timedelta',
-    'enum', 'set', 'frozenset', 'tuple', 'email', 'url', 'ip', 'ipv4', 'ipv6', 'path', 'dict',
+    'enum', 'set', 'frozenset', 'tuple', 'union', 'email', 'url', 'ip', 'ipv4', 'ipv6', 'path', 'dict',
 }
 _CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array', 'set', 'frozenset', 'tuple'}
 _TRANSFORM_KEYS = {'pre_transform', 'transform'}
@@ -52,7 +52,7 @@ _FIELD_OPTION_KEYS = {
     'optional', 'nullable', 'default', 'empty_list',
     'transform', 'pre_transform', 'skip_failed', 'list_dicts',
 }
-_VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'full_regex', 'choices', 'cast', 'key_regex'}
+_VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'full_regex', 'choices', 'cast', 'key_regex', 'keys', 'values', 'any_of'}
 _BASE_CONSTRAINT_KEYS = _FIELD_OPTION_KEYS | _VALIDATOR_KWARGS
 
 _CACHE: 'weakref.WeakKeyDictionary[type, ClassAdaptor[Any]]' = weakref.WeakKeyDictionary()
@@ -248,6 +248,9 @@ def _compile_dict_type(args, module_name, frames_box):
         val_tp = _resolve_ref(args[1], module_name, frames_box)
         if _is_nested_class(val_tp):
             return {'type': 'aso_array'}, ('aso', val_tp)
+        val_spec, val_ref = _compile_field_type(args[1], module_name, frames_box)
+        if val_ref is None and 'nested' not in val_spec:
+            return {'type': 'dict', 'keys': {'type': 'str'}, 'values': val_spec}, None
     raise TypeError(f'Unsupported parameterized dict annotation in Maat: dict[{args!r}]')
 
 
@@ -289,17 +292,32 @@ def _compile_tuple_type(tp, args, module_name, frames_box):
     return {'type': 'tuple', 'items': tuple(pos_specs)}, None
 
 
+def _compile_union_type(tp, module_name, frames_box):
+    raw_args = get_args(tp)
+    non_none = [a for a in raw_args if a is not _NONE_TYPE]
+    has_none = len(non_none) < len(raw_args)
+    if len(non_none) == 1:
+        spec, ref_info = _compile_field_type(non_none[0], module_name, frames_box)
+        if has_none:
+            spec['nullable'] = True
+        return spec, ref_info
+    branches = []
+    for a in non_none:
+        bspec, bref = _compile_field_type(a, module_name, frames_box)
+        if bref is not None or 'nested' in bspec:
+            raise TypeError(f'Unsupported nested class or container in Union: {tp!r}')
+        branches.append(bspec)
+    out_spec = {'type': 'union', 'any_of': tuple(branches)}
+    if has_none:
+        out_spec['nullable'] = True
+    return out_spec, None
+
+
 def _compile_origin_type(origin, tp, module_name, frames_box):
     if origin is Literal:
         return {'type': 'enum', 'choices': tuple(get_args(tp))}, None
     if origin in _UNION_ORIGINS:
-        raw_args = get_args(tp)
-        non_none = [a for a in raw_args if a is not _NONE_TYPE]
-        if len(non_none) != 1 or len(non_none) == len(raw_args):
-            raise TypeError(f'Only Optional[T] / T | None unions are supported, got {tp!r}')
-        spec, ref_info = _compile_field_type(non_none[0], module_name, frames_box)
-        spec['nullable'] = True
-        return spec, ref_info
+        return _compile_union_type(tp, module_name, frames_box)
     if origin is list:
         return _compile_list_type(get_args(tp), module_name, frames_box)
     if origin is dict:
@@ -663,6 +681,16 @@ def _build_adaptor_graph(adaptor_cls, cls, frames_box, mutate_class=True, call_p
 
 
 class ClassAdaptor(Generic[T]):
+    counter_dict: Dict[str, Any]
+    _cls_ref: Any
+    _is_slotted: bool
+    _nested: Tuple[Any, ...]
+    _mutable_defaults: Tuple[Any, ...]
+    _has_mutable_defaults: bool
+    _has_transforms: bool
+    _call_post_init: bool
+    _runner: Any
+
     def __new__(adaptor_cls, cls: Type[T], *, mutate_class: bool = True, call_post_init: bool = False) -> 'ClassAdaptor[T]':
         if adaptor_cls is ClassAdaptor and mutate_class and not call_post_init:
             try:
@@ -671,7 +699,7 @@ class ClassAdaptor(Generic[T]):
                 cached = None
             if cached is not None:
                 return cached
-        frames_box = []
+        frames_box: list = []
         return _build_adaptor_graph(adaptor_cls, cls, frames_box, mutate_class=mutate_class, call_post_init=call_post_init)
 
     cls = property(lambda s: s._cls_ref())  # type: ignore[assignment]

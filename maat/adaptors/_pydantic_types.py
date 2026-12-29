@@ -775,7 +775,7 @@ _PYD_VALIDATORS = {
     '__pyd_union__': _pyd_union, '__pyd_pos_tuple__': _pyd_pos_tuple, '__pyd_list__': _pyd_list_box, '__pyd_dict__': _pyd_dict_box,
 }
 for _pfn in _PYD_VALIDATORS.values():
-    _pfn.takes_item = True
+    setattr(_pfn, 'takes_item', True)
 
 
 def _type_branch_label(tp):
