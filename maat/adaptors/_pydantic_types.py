@@ -552,7 +552,8 @@ def _eval_item_spec(val, spec, strict_override=None, from_json=False, context=No
         return spec['sub_pa']._validate_raw_for_container(val, strict=strict_override, from_json=from_json, context=context)
     if strict_override is None and not from_json and '_fast_eval' in spec:
         return spec['_fast_eval'](val)
-    fn = _maat_types[spec['type']]
+    tp = spec['type']
+    fn = _PYD_VALIDATORS[tp] if tp in _PYD_VALIDATORS else _maat_types[tp]
     eff_spec = {**spec, 'strict': (spec.get('strict', False) if strict_override is None else strict_override), 'strict_override': strict_override, 'from_json': from_json} if (strict_override is not None or from_json) else spec
     return fn(val, None, eff_spec)
 
@@ -775,7 +776,6 @@ _PYD_VALIDATORS = {
 }
 for _pfn in _PYD_VALIDATORS.values():
     _pfn.takes_item = True
-_maat_types.update(_PYD_VALIDATORS)
 
 
 def _type_branch_label(tp):
@@ -847,7 +847,7 @@ _FAST_EVAL_BUILDERS = {
 
 
 def _make_fast_eval(spec):
-    if 'sub_pa' not in spec:
+    if 'sub_pa' not in spec and 'pre_transform' not in spec and 'transform' not in spec:
         builder = _FAST_EVAL_BUILDERS.get(spec.get('type'))
         if builder is not None:
             fn = builder(spec)

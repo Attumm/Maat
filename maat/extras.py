@@ -1,11 +1,12 @@
 import functools
-import inspect
 
-from .adaptors.classes import ClassAdaptor, compile_class
 from .maat import Invalid, scale
 
 
 def _compile_function_schema(func):
+    import inspect
+    from .adaptors.classes import compile_class
+
     sig = inspect.signature(func)
     annotations, attrs = {}, {}
     for name, param in sig.parameters.items():
@@ -24,18 +25,22 @@ def _compile_function_schema(func):
 def _resolve_schema(validation_dic, func):
     if validation_dic is None:
         return _compile_function_schema(func)
-    if isinstance(validation_dic, type):
-        return compile_class(validation_dic)
-    if isinstance(validation_dic, ClassAdaptor):
-        return validation_dic.counter_dict
+    if not isinstance(validation_dic, dict):
+        from .adaptors.classes import ClassAdaptor, compile_class
+        if isinstance(validation_dic, type):
+            return compile_class(validation_dic)
+        if isinstance(validation_dic, ClassAdaptor):
+            return validation_dic.counter_dict
     return validation_dic
 
 
 def protected(validation_dic=None, fail_is_none=False, custom_exception=None):
     bare_func = None
-    if callable(validation_dic) and not isinstance(validation_dic, (type, ClassAdaptor)):
-        bare_func = validation_dic
-        validation_dic = None
+    if validation_dic is not None and not isinstance(validation_dic, (dict, type)) and callable(validation_dic):
+        from .adaptors.classes import ClassAdaptor
+        if not isinstance(validation_dic, ClassAdaptor):
+            bare_func = validation_dic
+            validation_dic = None
 
     def decorator(func):
         schema = _resolve_schema(validation_dic, func)

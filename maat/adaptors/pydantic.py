@@ -1,16 +1,15 @@
 import dataclasses
 import inspect
 import json
-import sys
 from typing import Any, ClassVar, Dict, Generic, TypeVar
 
 from ..exceptions import Invalid
 from ..validations import Email as EmailStr, HttpUrl, Url as AnyUrl
 from ._pydantic_bridge import (
-    FieldInfo, _PydanticImportHook, _instance_to_shallow_dict, _to_pydantic_core_error, accepts_info_arg,
+    FieldInfo, _instance_to_shallow_dict, _to_pydantic_core_error, accepts_info_arg,
     attach_hash, attach_model_dunders, build_core_schema, build_obj_schema_pa, can_fast_dict,
     compact_or_indented_json, dump_any_value, dump_model_pa, fast_validate_dict, format_validation_message,
-    get_or_init_extra_dict, install_pydantic_bridge, json_norm, json_safe_err_val,
+    get_or_init_extra_dict, install_pydantic_bridge as _install_bridge_impl, json_norm, json_safe_err_val,
     lookup_fields_set, new_pa_instance, parameterize_generic_model, run_into_pa,
 )
 from ._pydantic_types import _PydFieldError, _PydMultiError, _err_to_list, _eval_item_spec, _spec_to_json_schema
@@ -165,7 +164,7 @@ class BaseModel:
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         attach_hash(cls, BaseModel, PydanticAdapter)
-        install_pydantic_bridge(BaseModel)
+        install_pydantic_bridge()
 
     __class_getitem__ = classmethod(parameterize_generic_model)
 
@@ -210,8 +209,10 @@ def pydantic_model(cls):
     return cls
 
 
-install_pydantic_bridge(BaseModel)
-if not any(isinstance(f, _PydanticImportHook) for f in sys.meta_path):
-    sys.meta_path.insert(0, _PydanticImportHook(BaseModel))
+def install_pydantic_bridge(pyd_mod=None):
+    _install_bridge_impl(BaseModel, pyd_mod)
 
-__all__ = ['AnyUrl', 'BaseModel', 'ConfigDict', 'EmailStr', 'Field', 'FieldInfo', 'HttpUrl', 'PydanticAdapter', 'TypeAdapter', 'ValidationError', 'ValidationInfo', '_to_pydantic_core_error', 'field_validator', 'model_validator', 'pydantic_model']
+
+install_pydantic_bridge()
+
+__all__ = ['AnyUrl', 'BaseModel', 'ConfigDict', 'EmailStr', 'Field', 'FieldInfo', 'HttpUrl', 'PydanticAdapter', 'TypeAdapter', 'ValidationError', 'ValidationInfo', '_to_pydantic_core_error', 'field_validator', 'install_pydantic_bridge', 'model_validator', 'pydantic_model']

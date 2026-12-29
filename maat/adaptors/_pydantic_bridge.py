@@ -17,7 +17,7 @@ from uuid import UUID
 import weakref
 
 from ..exceptions import Invalid
-from ..maat import _scale, _validate
+from ..maat import get_transformation_func
 from . import _pydantic_types as _pt
 from ._pydantic_types import (
     _PydFieldError, _PydMultiError, _apply_constraint_meta, _attach_sub_fast_eval,
@@ -460,9 +460,39 @@ def compile_class_into_pa(pa, cls, raw_fields, cfg, frames_box, extra_ns, adapte
         finfos[fname] = FieldInfo(annotation=ann, default=raw_def, default_factory=raw_fac, optional=bool(spec.get('optional')), alias=alias, frozen=bool(pmeta.get('frozen')), description=pmeta.get('description'), title=pmeta.get('title'), examples=pmeta.get('examples'), constraints=c_over)
     pa._counter_dict, pa._allowed_keys, pa._frozen_fields, pa._sub_models = cdict, frozenset(cdict), frozenset(frozen_f), sub_models
     pa._fast_fields = tuple((fn, sp, _make_fast_eval(sp), ('default' in sp or bool(sp.get('optional')))) for fn, sp in cdict.items())
+    pa._exec_fields = tuple(
+        (fn, _build_pa_field_eval(fn, sp, fe), ('default' in sp), sp.get('default'), bool(sp.get('optional')))
+        for fn, sp, fe, _ in pa._fast_fields
+    )
     pa._mutable_defaults, pa._has_mutable_defaults, pa._has_transforms = tuple(mut_defaults), bool(mut_defaults), has_tr
     pa._model_fields, pa._field_metas, pa._alias_to_field, pa._field_to_alias, pa._has_aliases = finfos, fmetas, a2f, f2a, bool(a2f)
     pa._model_before, pa._model_wrap, pa._field_validators, pa._model_after = collect_validators(cls, bm_cls, tuple(cdict))
+
+
+def _build_pa_field_eval(fn, sp, fe):
+    vfn = _pt._PYD_VALIDATORS.get(sp['type']) or _pt._maat_types[sp['type']]
+    if 'pre_transform' in sp or 'transform' in sp:
+        base = lambda v, _fn=fn, _sp=sp, _vf=vfn: get_transformation_func(_sp, 'transform')(_vf(get_transformation_func(_sp, 'pre_transform')(v), _fn, _sp))  # noqa: E731
+        return (lambda v, _b=base: None if v is None else _b(v)) if sp.get('nullable') else base
+    if fe is not None:
+        return fe
+    base = lambda v, _fn=fn, _sp=sp, _vf=vfn: _vf(v, _fn, _sp)  # noqa: E731
+    return (lambda v, _b=base: None if v is None else _b(v)) if sp.get('nullable') else base
+
+
+def _run_pa_dict(pa, input_dict):
+    if not (type(input_dict) is dict and input_dict.keys() <= pa._allowed_keys):
+        if not isinstance(input_dict, dict) or not (input_dict.keys() <= pa._allowed_keys):
+            raise Invalid('invalid keys')
+    out = {}
+    for fn, eval_fn, has_def, def_val, is_opt in pa._exec_fields:
+        if fn in input_dict:
+            out[fn] = eval_fn(input_dict[fn])
+        elif has_def:
+            out[fn] = def_val
+        elif not is_opt:
+            raise Invalid(f'key:"{fn}" is not set')
+    return out
 
 
 def new_pa_instance(adapter_cls, tp):
@@ -508,7 +538,7 @@ def init_pa_cls(pa, cls, pa_base, bm_cls):
     pa._counter_dict, pa._sub_models, pa._has_transforms, pa._fast_dict_ok = {}, {}, False, False
     raw_fields, plan, extra_ns = gather_mro_fields(cls, bm_cls, frames)
     compile_class_into_pa(pa, cls, raw_fields, cfg, frames, extra_ns, pa_base, bm_cls)
-    pa._runner = _scale if pa._has_transforms else _validate
+    pa._runner = lambda d, _pa=pa: _run_pa_dict(_pa, d)
     pa._fast_dict_ok = not (pa._is_slotted or pa._has_aliases or pa._model_before or pa._model_wrap or pa._field_validators or pa._model_after)
     pa._fast_no_allow = pa._fast_dict_ok and pa._extra_mode != 'allow'
     pa._fast_fn = fast_validate_dict
@@ -709,7 +739,7 @@ def fast_validate_dict(pa, data):
     mapped, retried = data, False
     while True:
         try:
-            validated = pa._runner(mapped, pa._counter_dict)
+            validated = pa._runner(mapped)
             break
         except Invalid as exc:
             if not retried and not isinstance(exc, (_PydFieldError, _PydMultiError)) and pa._extra_mode == 'ignore' and not pa._allowed_keys.issuperset(data):
@@ -736,7 +766,7 @@ def _run_pa_core(pa, data, target, strict, from_attrs, from_json, context):
             if errs:
                 raise ve_cls(None, errors=errs, title=cname)
         else:
-            validated = pa._runner(mapped, pa._counter_dict)
+            validated = pa._runner(mapped)
             if pa._has_mutable_defaults:
                 _materialize_mut_defaults(pa, validated, bm_cls)
         return _hydrate_pa_instance(pa, validated, target, extras, preset, sset, context)
@@ -840,8 +870,13 @@ def build_core_schema(cls, pa, ve_cls):
 
 
 def install_pydantic_bridge(bm_cls, pyd_mod=None):
-    pyd_bm = getattr(pyd_mod if pyd_mod is not None else sys.modules.get('pydantic'), 'BaseModel', None)
-    if pyd_bm is None or _BRIDGE_STATE['installed']:
+    eff_mod = pyd_mod if pyd_mod is not None else sys.modules.get('pydantic')
+    pyd_bm = getattr(eff_mod, 'BaseModel', None)
+    if pyd_bm is None:
+        if pyd_mod is None and not any(isinstance(f, _PydanticImportHook) for f in sys.meta_path):
+            sys.meta_path.insert(0, _PydanticImportHook(bm_cls))
+        return
+    if _BRIDGE_STATE['installed']:
         return
     mc = type(pyd_bm)
     orig_sub, orig_inst = mc.__dict__.get('__subclasscheck__', type.__subclasscheck__), mc.__dict__.get('__instancecheck__', type.__instancecheck__)
