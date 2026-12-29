@@ -35,6 +35,7 @@ from maat import (
     ipv6_validation,
     path_validation,
     scale,
+    scale_class,
     set_validation,
     time_validation,
     timedelta_validation,
@@ -886,7 +887,8 @@ class TestDefaultTypesInAdaptors(unittest.TestCase):
         finally:
             registered_transformation.pop('up_test', None)
 
-        # 3. Mutable defaults (list / dict / set) are cloned in raw validate() and scale()
+        # 3. Raw validate() / scale() return item['default'] directly (zero cloning);
+        #    ClassAdaptor isolates mutable defaults in the adaptor layer.
         mut_schema = {
             'tags': {'type': 'list', 'default': ['a']},
             'meta': {'type': 'dict', 'default': {'nested': [1]}},
@@ -894,14 +896,28 @@ class TestDefaultTypesInAdaptors(unittest.TestCase):
             'count': {'type': 'int', 'default': 5},
         }
         r1 = validate({}, mut_schema)
-        r1['tags'].append('mutated')
-        r1['meta']['nested'].append(99)
-        r1['roles'].add('admin')
+        self.assertIs(r1['tags'], mut_schema['tags']['default'])
+        self.assertIs(r1['meta'], mut_schema['meta']['default'])
+        self.assertIs(r1['roles'], mut_schema['roles']['default'])
         r2 = scale({}, mut_schema)
-        self.assertEqual(r2, {'tags': ['a'], 'meta': {'nested': [1]}, 'roles': {'viewer'}, 'count': 5})
-        r2['tags'].append('mutated2')
+        self.assertIs(r2['tags'], mut_schema['tags']['default'])
         r3 = validate({}, mut_schema, handle_all_errors=True)
-        self.assertEqual(r3, {'tags': ['a'], 'meta': {'nested': [1]}, 'roles': {'viewer'}, 'count': 5})
+        self.assertIs(r3['roles'], mut_schema['roles']['default'])
+
+        class _MutClassDefaults:
+            tags: typing.List[str] = ['a']
+            meta: dict = {'default': {'nested': [1]}}
+            roles: Set[str] = {'viewer'}
+
+        c1 = validate_class({}, _MutClassDefaults)
+        c1['tags'].append('mutated')
+        c1['meta']['nested'].append(99)
+        c1['roles'].add('admin')
+        c2 = scale_class({}, _MutClassDefaults)
+        self.assertEqual(c2, {'tags': ['a'], 'meta': {'nested': [1]}, 'roles': {'viewer'}})
+        inst = to_instance({}, _MutClassDefaults)
+        self.assertEqual(inst.tags, ['a'])
+        self.assertEqual(inst.roles, {'viewer'})
 
         # 4. full_regex enforces fullmatch across str, email, url, and ClassAdaptor
         self.assertEqual(str_validation('12345', full_regex=r'\d+'), '12345')
