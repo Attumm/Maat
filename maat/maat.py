@@ -48,17 +48,6 @@ def find_missing_keys(input_dict, counter_dict):
         raise Invalid(f"{input_dict} not a dictionary but is of type {type(input_dict).__name__}")
 
 
-_MUTABLE_DEFAULT_TYPES = (list, dict, set)
-
-
-def _clone_default(val):
-    if isinstance(val, list):
-        return [_clone_default(x) if isinstance(x, _MUTABLE_DEFAULT_TYPES) else x for x in val]
-    if isinstance(val, dict):
-        return {k: (_clone_default(v) if isinstance(v, _MUTABLE_DEFAULT_TYPES) else v) for k, v in val.items()}
-    return {_clone_default(x) if isinstance(x, _MUTABLE_DEFAULT_TYPES) else x for x in val}
-
-
 def _scale(input_dict, counter_dict):  # noqa:C901
 
     if not keys_equality(input_dict, counter_dict):
@@ -70,8 +59,7 @@ def _scale(input_dict, counter_dict):  # noqa:C901
             val = input_dict[key]
         except KeyError:
             if DEFAULT in item:
-                d = item[DEFAULT]
-                validated_items[key] = _clone_default(d) if isinstance(d, _MUTABLE_DEFAULT_TYPES) else d
+                validated_items[key] = item[DEFAULT]
                 continue
             elif item.get(OPTIONAL):
                 continue
@@ -156,8 +144,7 @@ def _validate(input_dict, counter_dict):  # noqa:C901
             val = input_dict[key]
         except KeyError:
             if DEFAULT in item:
-                d = item[DEFAULT]
-                validated_items[key] = _clone_default(d) if isinstance(d, _MUTABLE_DEFAULT_TYPES) else d
+                validated_items[key] = item[DEFAULT]
                 continue
             elif item.get(OPTIONAL):
                 continue
@@ -317,8 +304,7 @@ def _eval_all_single_key(key, item, input_dict, use_transforms, prefix, validate
     loc = (*prefix, key)
     if key not in input_dict:
         if DEFAULT in item:
-            d = item[DEFAULT]
-            validated_items[key] = _clone_default(d) if isinstance(d, _MUTABLE_DEFAULT_TYPES) else d
+            validated_items[key] = item[DEFAULT]
         elif not item.get(OPTIONAL):
             errors.append({"loc": loc, "msg": f'key:"{key}" is not set'})
         return
