@@ -31,8 +31,11 @@ from .classes import (
     _is_plain_instance, _is_valid_schema_type, _parse_dc_field,
 )
 
+_MISSING = object()
 _FIELDS_SET, _SLOTTED_FIELDS_SET, _EXTRA_DATA = {}, {}, {}
+_SLOTTED_FIN_HOOKED: 'weakref.WeakSet[type]' = weakref.WeakSet()
 _PYDANTIC_CACHE: 'weakref.WeakKeyDictionary[type, Any]' = weakref.WeakKeyDictionary()
+_PYD_RAW_FIELDS_CACHE: 'weakref.WeakKeyDictionary[type, Any]' = weakref.WeakKeyDictionary()
 _COMPILE_LOCK = threading.RLock()
 _IN_PROGRESS: Dict[type, Any] = {}
 _BRIDGE_STATE = {'installed': False}
@@ -85,19 +88,35 @@ class FieldInfo:
         return f"FieldInfo({', '.join(parts)})"
 
 
+def _ensure_slotted_finalizer(cls):
+    if cls not in _SLOTTED_FIN_HOOKED:
+        prev_del = getattr(cls, '__del__', None)
+
+        def _slot_del(self, _prev=prev_del):
+            _SLOTTED_FIELDS_SET.pop(id(self), None)
+            if _prev is not None:
+                _prev(self)
+
+        setattr(cls, '__del__', _slot_del)
+        _SLOTTED_FIN_HOOKED.add(cls)
+
+
 def record_fields_set(inst, keys):
-    oid = id(inst)
-    try:
+    oid, cls = id(inst), type(inst)
+    if cls.__weakrefoffset__:
         _FIELDS_SET[oid] = (weakref.ref(inst, lambda _r, i=oid: _FIELDS_SET.pop(i, None)), keys)
-    except TypeError:
-        if '__del__' not in type(inst).__dict__:
-            setattr(type(inst), '__del__', lambda s: _SLOTTED_FIELDS_SET.pop(id(s), None))
-        _SLOTTED_FIELDS_SET[oid] = keys
+    else:
+        _ensure_slotted_finalizer(cls)
+        _SLOTTED_FIELDS_SET[oid] = (weakref.ref(cls), keys)
 
 
 def lookup_fields_set(inst):
-    entry = _FIELDS_SET.get(id(inst))
-    return entry[1] if (entry is not None and entry[0]() is inst) else _SLOTTED_FIELDS_SET.get(id(inst))
+    oid, cls = id(inst), type(inst)
+    if cls.__weakrefoffset__:
+        entry = _FIELDS_SET.get(oid)
+        return entry[1] if (entry is not None and entry[0]() is inst) else None
+    s_entry = _SLOTTED_FIELDS_SET.get(oid)
+    return s_entry[1] if (s_entry is not None and s_entry[0]() is cls) else None
 
 
 def add_field_to_set(inst, fname):
@@ -248,7 +267,8 @@ def _should_skip_field(fn, spec, val, fset, exclude_none, exclude_unset, exclude
 
 
 def dump_model_pa(pa, inst, *, mode, by_alias, include, exclude, exclude_none, exclude_unset, exclude_defaults):
-    raw = _instance_to_shallow_dict(inst) if _is_plain_instance(inst) else dict(inst)
+    is_plain = _is_plain_instance(inst)
+    raw = ({fn: v for fn in pa._counter_dict if (v := getattr(inst, fn, _MISSING)) is not _MISSING} if pa._is_slotted else inst.__dict__) if is_plain else dict(inst)
     fset, out = (lookup_fields_set(inst) if exclude_unset else None), {}
     kw = {'mode': mode, 'by_alias': by_alias, 'exclude_none': exclude_none, 'exclude_unset': exclude_unset, 'exclude_defaults': exclude_defaults}
     for fn, spec in pa._counter_dict.items():
@@ -261,7 +281,7 @@ def dump_model_pa(pa, inst, *, mode, by_alias, include, exclude, exclude_none, e
         is_poly = sub_pa is not None and val is not None and type(val) is not sub_pa.cls and isinstance(val, sub_pa.cls)
         out[out_k] = dump_model_pa(sub_pa, val, include=sub_i, exclude=sub_x, **kw) if is_poly else dump_any_value(val, include=sub_i, exclude=sub_x, **kw)
     if pa._extra_mode == 'allow':
-        ex_src = lookup_extra_live(inst) if _is_plain_instance(inst) else None
+        ex_src = lookup_extra_live(inst) if is_plain else None
         for ek, ev in (ex_src if ex_src is not None else {k: v for k, v in raw.items() if k not in pa._counter_dict}).items():
             skip_e, sub_i, sub_x = should_skip_by_inc_exc(ek, include, exclude)
             if not skip_e and not (exclude_none and ev is None) and not (exclude_unset and fset is not None and ek not in fset):
@@ -416,8 +436,8 @@ def gather_mro_fields(cls, bm_cls, frames_box):
         if base in (object, bm_cls):
             continue
         own = base.__dict__
-        if '__maat_pyd_fields__' in own and base is not cls:
-            fields.update(own['__maat_pyd_fields__'])
+        if base in _PYD_RAW_FIELDS_CACHE and base is not cls:
+            fields.update(_PYD_RAW_FIELDS_CACHE[base])
             continue
         cached, dc_fields, to_strip, declared = own.get(_CONSTRAINTS_CACHE), own.get('__dataclass_fields__') or None, {}, []
         for name, ann in own.get('__annotations__', {}).items():
@@ -498,7 +518,7 @@ def _run_pa_dict(pa, input_dict):
 def new_pa_instance(adapter_cls, tp):
     pa_base, bm_cls = _RUNTIME['pa'], _RUNTIME['bm']
     if adapter_cls is pa_base and isinstance(tp, type):
-        cached_pa = tp.__dict__.get('__maat_pa__')
+        cached_pa = tp.__dict__.get('__maat_pa__') or _PYDANTIC_CACHE.get(tp)
         if cached_pa is not None:
             return cached_pa
     is_cls = isinstance(tp, type) and _is_valid_schema_type(tp) and tp not in _pt._DIRECT_TYPE_MAP and not issubclass(tp, enum.Enum)
@@ -523,7 +543,8 @@ def new_pa_instance(adapter_cls, tp):
             _IN_PROGRESS.pop(tp, None) if adapter_cls is pa_base else None
         if adapter_cls is pa_base:
             _PYDANTIC_CACHE[tp] = inst
-            setattr(tp, '__maat_pa__', inst)
+            if issubclass(tp, bm_cls):
+                setattr(tp, '__maat_pa__', inst)
         return inst
 
 
@@ -542,7 +563,8 @@ def init_pa_cls(pa, cls, pa_base, bm_cls):
     pa._fast_dict_ok = not (pa._is_slotted or pa._has_aliases or pa._model_before or pa._model_wrap or pa._field_validators or pa._model_after)
     pa._fast_no_allow = pa._fast_dict_ok and pa._extra_mode != 'allow'
     pa._fast_fn = fast_validate_dict
-    setattr(cls, '__maat_pyd_fields__', dict(raw_fields)) if '__maat_pyd_fields__' not in cls.__dict__ else None
+    if cls not in _PYD_RAW_FIELDS_CACHE:
+        _PYD_RAW_FIELDS_CACHE[cls] = dict(raw_fields)
     for base, to_strip, declared in plan:
         _commit_base(base, to_strip, declared)
 

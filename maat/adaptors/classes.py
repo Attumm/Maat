@@ -612,7 +612,25 @@ def _unwrap_field(cur, key, kind, sub_nested, stack):
         cur[key] = {k: _unwrap_dict(v, sub_nested, stack) for k, v in val.items()}
 
 
-def _build_adaptor_graph(adaptor_cls, cls, frames_box):
+def _hydrate_with_post_init(ad, d):
+    for key, kind, sub in ad._nested:
+        val = d.get(key)
+        if val is None:
+            continue
+        if kind == 'single':
+            d[key] = _hydrate_with_post_init(sub, val)
+        elif kind == 'list' and isinstance(val, list):
+            d[key] = [_hydrate_with_post_init(sub, item) for item in val]
+        elif kind == 'aso' and isinstance(val, dict):
+            d[key] = {k: _hydrate_with_post_init(sub, v) for k, v in val.items()}
+    inst = _bind_instance_data(ad._cls_ref(), ad._is_slotted, d)
+    post_fn = getattr(inst, '__post_init__', None)
+    if post_fn is not None:
+        post_fn()
+    return inst
+
+
+def _build_adaptor_graph(adaptor_cls, cls, frames_box, mutate_class=True, call_post_init=False):
     root_target = object.__new__(adaptor_cls)
     adaptors, parsed, visiting, plans = {}, {}, set(), []
     used_nested_dicts = set()
@@ -629,21 +647,24 @@ def _build_adaptor_graph(adaptor_cls, cls, frames_box):
         else:
             visiting.discard(cur_cls)
             target = root_target if cur_cls is cls else object.__new__(ClassAdaptor)
-            adaptors[cur_cls] = _finalize_adaptor(target, cur_cls, parsed[cur_cls], adaptors, used_nested_dicts)
+            fin = _finalize_adaptor(target, cur_cls, parsed[cur_cls], adaptors, used_nested_dicts)
+            fin._call_post_init = call_post_init
+            adaptors[cur_cls] = fin
 
-    for plan in plans:
-        for base, base_to_cache, declared_names in plan:
-            _commit_base(base, base_to_cache, declared_names)
-
-    for compiled_cls, compiled_ad in adaptors.items():
-        if type(compiled_ad) is ClassAdaptor:
-            _CACHE[compiled_cls] = compiled_ad
+    if mutate_class:
+        for plan in plans:
+            for base, base_to_cache, declared_names in plan:
+                _commit_base(base, base_to_cache, declared_names)
+        if not call_post_init:
+            for compiled_cls, compiled_ad in adaptors.items():
+                if type(compiled_ad) is ClassAdaptor:
+                    _CACHE[compiled_cls] = compiled_ad
     return root_target
 
 
 class ClassAdaptor(Generic[T]):
-    def __new__(adaptor_cls, cls: Type[T]) -> 'ClassAdaptor[T]':
-        if adaptor_cls is ClassAdaptor:
+    def __new__(adaptor_cls, cls: Type[T], *, mutate_class: bool = True, call_post_init: bool = False) -> 'ClassAdaptor[T]':
+        if adaptor_cls is ClassAdaptor and mutate_class and not call_post_init:
             try:
                 cached = _CACHE.get(cls)
             except TypeError:
@@ -651,7 +672,7 @@ class ClassAdaptor(Generic[T]):
             if cached is not None:
                 return cached
         frames_box = []
-        return _build_adaptor_graph(adaptor_cls, cls, frames_box)
+        return _build_adaptor_graph(adaptor_cls, cls, frames_box, mutate_class=mutate_class, call_post_init=call_post_init)
 
     cls = property(lambda s: s._cls_ref())  # type: ignore[assignment]
 
@@ -680,7 +701,7 @@ class ClassAdaptor(Generic[T]):
                     _hydrate_field(cur, key, kind, sub, stack)
         return _bind_instance_data(self._cls_ref(), self._is_slotted, validated)
 
-    def to_instance(self, data: Any, handle_all_errors: bool = False) -> T:
+    def to_instance(self, data: Any, handle_all_errors: bool = False, *, call_post_init: Optional[bool] = None) -> T:
         out = self._runner(
             data if type(data) is dict else self.to_dict(data),
             self.counter_dict,
@@ -688,7 +709,8 @@ class ClassAdaptor(Generic[T]):
         )
         if self._has_mutable_defaults:
             _detach_mutable_defaults(self, out)
-        return self._hydrate(out)
+        use_post = self._call_post_init if call_post_init is None else call_post_init
+        return _hydrate_with_post_init(self, out) if use_post else self._hydrate(out)
 
     __call__ = to_instance
 
@@ -730,8 +752,8 @@ def scale_class(data: Any, cls: Type[Any], handle_all_errors: bool = False) -> D
     return _get_adaptor(cls).scale(data, handle_all_errors=handle_all_errors)
 
 
-def to_instance(data: Any, cls: Type[T], handle_all_errors: bool = False) -> T:
-    return _get_adaptor(cls).to_instance(data, handle_all_errors=handle_all_errors)
+def to_instance(data: Any, cls: Type[T], handle_all_errors: bool = False, *, call_post_init: bool = False) -> T:
+    return _get_adaptor(cls).to_instance(data, handle_all_errors=handle_all_errors, call_post_init=call_post_init)
 
 
 def to_dict(obj: Any, cls: Optional[Type[Any]] = None) -> Dict[str, Any]:
