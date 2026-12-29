@@ -8,10 +8,13 @@ from .classes import (
     validate_class,
 )
 from .pydantic import (
+    AnyUrl,
     BaseModel,
     ConfigDict,
+    EmailStr,
     Field,
     FieldInfo,
+    HttpUrl,
     PydanticAdapter,
     TypeAdapter,
     ValidationError,
@@ -22,12 +25,15 @@ from .pydantic import (
 )
 
 __all__ = [
+    'AnyUrl',
     'BaseModel',
     'ClassAdapter',
     'ClassAdaptor',
     'ConfigDict',
+    'EmailStr',
     'Field',
     'FieldInfo',
+    'HttpUrl',
     'PydanticAdapter',
     'TypeAdapter',
     'ValidationError',

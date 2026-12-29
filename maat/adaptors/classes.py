@@ -1,14 +1,18 @@
 import dataclasses
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 import enum
 import inspect
+from ipaddress import IPv4Address, IPv6Address
+from pathlib import Path, PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 import sys
 import types as _py_types
-from typing import Any, ClassVar, Dict, ForwardRef, Generic, Optional, Type, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import Any, ClassVar, Dict, ForwardRef, Generic, Literal, Optional, Tuple, Type, TypeVar, Union, get_args, get_origin, get_type_hints
 from uuid import UUID
 import weakref
 
 from ..maat import scale as _scale, validate as _validate
-from ..validations import types as _maat_types
+from ..validations import Email, HttpUrl, Url, types as _maat_types
 
 T = TypeVar('T')
 
@@ -16,13 +20,25 @@ _NONE_TYPE = type(None)
 _HEAPTYPE_FLAG = 1 << 9
 _KW_ONLY = getattr(dataclasses, 'KW_ONLY', None)
 _UNION_ORIGINS = (Union, getattr(_py_types, 'UnionType', Union))
-_TYPE_NAMES = {int: 'int', str: 'str', float: 'float', UUID: 'uuid', list: 'list', dict: 'dict'}
-_BUILTIN_NON_LIST_TYPES = {'int', 'str', 'float', 'uuid', 'dict'}
-_CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array'}
+_TYPE_NAMES = {
+    int: 'int', str: 'str', float: 'float', bool: 'bool', bytes: 'bytes', UUID: 'uuid',
+    Decimal: 'decimal', datetime: 'datetime', date: 'date', time: 'time', timedelta: 'timedelta',
+    Path: 'path', PurePath: 'path', PosixPath: 'path', WindowsPath: 'path', PurePosixPath: 'path', PureWindowsPath: 'path',
+    IPv4Address: 'ipv4', IPv6Address: 'ipv6', Email: 'email', Url: 'url', HttpUrl: 'url',
+    list: 'list', dict: 'dict', set: 'set', frozenset: 'frozenset', tuple: 'tuple',
+}
+_BUILTIN_NON_LIST_TYPES = {
+    'int', 'str', 'float', 'bool', 'bytes', 'uuid', 'decimal', 'datetime', 'date', 'time', 'timedelta',
+    'enum', 'set', 'frozenset', 'tuple', 'email', 'url', 'ip', 'ipv4', 'ipv6', 'path', 'dict',
+}
+_CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array', 'set', 'frozenset', 'tuple'}
 _TRANSFORM_KEYS = {'pre_transform', 'transform'}
 _CONSTRAINTS_CACHE = '__maat_constraints__'
 
-_NON_SCHEMA_BASES = (dict, list, tuple, set, frozenset, bytes, str, int, float, BaseException, enum.Enum)
+_NON_SCHEMA_BASES = (
+    dict, list, tuple, set, frozenset, bytes, str, int, float, BaseException, enum.Enum,
+    Decimal, date, time, timedelta, PurePath, IPv4Address, IPv6Address,
+)
 _NON_PLAIN_INSTANCES = (
     type, _py_types.FunctionType, _py_types.BuiltinFunctionType,
     _py_types.MethodType, _py_types.ModuleType, BaseException,
@@ -78,11 +94,15 @@ def _copy_tree(root, materialize=False):
                     stack.append((v, child))
                 elif isinstance(v, list):
                     dst[k] = [_copy_tree(x, materialize) for x in v]
+                elif isinstance(v, set):
+                    dst[k] = {_copy_tree(x, materialize) for x in v}
                 else:
                     dst[k] = v
         return out
     if isinstance(root, list):
         return [_copy_tree(x, materialize) for x in root]
+    if isinstance(root, set):
+        return {_copy_tree(x, materialize) for x in root}
     return root
 
 
@@ -255,10 +275,38 @@ def _compile_field_type(tp, module_name, frames_box):
     return spec, ref_info
 
 
-def _compile_core_type(tp, module_name, frames_box):
-    if isinstance(tp, str):
-        return {'type': tp}, None
-    origin = get_origin(tp)
+def _compile_set_type(origin, args, module_name, frames_box):
+    tp_name = 'frozenset' if origin is frozenset else 'set'
+    if not args or isinstance(args[0], TypeVar):
+        return {'type': tp_name}, None
+    inner_spec, inner_ref = _compile_field_type(args[0], module_name, frames_box)
+    if inner_ref is not None or inner_spec['type'] in _CONTAINER_TYPES:
+        raise TypeError(f'Unsupported nested {tp_name} element type in Maat: {args[0]!r}')
+    return {'type': tp_name, 'items': inner_spec}, None
+
+
+def _compile_tuple_type(tp, args, module_name, frames_box):
+    if tp is not Tuple and (args == ((),) or (not args and getattr(tp, '__args__', None) == ())):
+        return {'type': 'tuple', 'max_amount': 0}, None
+    if not args or all(isinstance(a, TypeVar) for a in args):
+        return {'type': 'tuple'}, None
+    if len(args) == 2 and args[1] is Ellipsis:
+        inner_spec, inner_ref = _compile_field_type(args[0], module_name, frames_box)
+        if inner_ref is not None or 'nested' in inner_spec:
+            raise TypeError(f'Unsupported nested tuple element type in Maat: {args[0]!r}')
+        return {'type': 'tuple', 'items': inner_spec}, None
+    pos_specs = []
+    for a in args:
+        sp, rinfo = _compile_field_type(a, module_name, frames_box)
+        if rinfo is not None or 'nested' in sp:
+            raise TypeError(f'Unsupported nested tuple element type in Maat: {a!r}')
+        pos_specs.append(sp)
+    return {'type': 'tuple', 'items': tuple(pos_specs)}, None
+
+
+def _compile_origin_type(origin, tp, module_name, frames_box):
+    if origin is Literal:
+        return {'type': 'enum', 'choices': tuple(get_args(tp))}, None
     if origin in _UNION_ORIGINS:
         raw_args = get_args(tp)
         non_none = [a for a in raw_args if a is not _NONE_TYPE]
@@ -271,14 +319,29 @@ def _compile_core_type(tp, module_name, frames_box):
         return _compile_list_type(get_args(tp), module_name, frames_box)
     if origin is dict:
         return _compile_dict_type(get_args(tp), module_name, frames_box)
+    if origin in (set, frozenset):
+        return _compile_set_type(origin, get_args(tp), module_name, frames_box)
+    if origin is tuple:
+        return _compile_tuple_type(tp, get_args(tp), module_name, frames_box)
+    return None
+
+
+def _compile_core_type(tp, module_name, frames_box):
+    if isinstance(tp, str):
+        return {'type': tp}, None
+    by_origin = _compile_origin_type(get_origin(tp), tp, module_name, frames_box)
+    if by_origin is not None:
+        return by_origin
+    if tp is Url:
+        return {'type': 'url', 'schemes': '*'}, None
     if tp in _TYPE_NAMES:
         return {'type': _TYPE_NAMES[tp]}, None
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return {'type': 'enum', 'enum_cls': tp}, None
     if isinstance(tp, type) and tp.__name__ in _maat_types:
         return {'type': tp.__name__}, None
     if _is_nested_class(tp):
         return {'type': 'dict'}, ('single', tp)
-    if tp is bool:
-        raise TypeError("Unsupported field annotation: <class 'bool'> (register maat.types['bool'] to enable bool)")
     raise TypeError(f'Unsupported field annotation: {tp!r}')
 
 
@@ -296,6 +359,8 @@ def _parse_dc_field(dc_field):
             def_val = {}
         elif dc_field.default_factory is list:
             def_val = []
+        elif dc_field.default_factory is set:
+            def_val = set()
         else:
             def_val = _FactorySentinel(dc_field.default_factory)
     return (cdict, has_def, def_val)
@@ -410,7 +475,7 @@ def _commit_base(base, base_to_cache, declared_names):
     own = base.__dict__
     ancestors = [a for a in base.__mro__[1:] if a is not object]
     for name in set(declared_names) | set(base_to_cache):
-        if name in own and isinstance(own[name], list):
+        if name in own and isinstance(own[name], (list, set)):
             setattr(base, name, _MutableDefaultDescriptor(own[name]))
         elif name not in own and any(
             name in a.__dict__ and not isinstance(a.__dict__[name], (_DeletedDefault, _py_types.MemberDescriptorType))
@@ -475,7 +540,7 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
             has_transforms = has_transforms or sub_ad._has_transforms
             has_mut_defaults = has_mut_defaults or sub_ad._has_mutable_defaults
         _merge_field_val_info(spec, val_info)
-        if 'default' in spec and isinstance(spec['default'], (dict, list, _FactorySentinel)):
+        if 'default' in spec and isinstance(spec['default'], (dict, list, set, _FactorySentinel)):
             mut_defaults.append((name, spec['default']))
             has_mut_defaults = True
         has_transforms = has_transforms or bool(_TRANSFORM_KEYS & spec.keys())

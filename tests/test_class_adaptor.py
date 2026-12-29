@@ -241,6 +241,7 @@ class TestClassAdaptor(unittest.TestCase):
             except Exception:
                 raise Invalid(f'key: "{key}" invalid datetime')
 
+        orig_dt = types['datetime']
         types['datetime'] = parse_iso_dt
         types['custom_tag'] = lambda val, key=None, prefix='', **kw: f'{prefix}{val}'
         registered_transformation['strip_str'] = lambda s: s.strip()
@@ -261,7 +262,7 @@ class TestClassAdaptor(unittest.TestCase):
             self.assertEqual(ev.title, 'Launch')
             self.assertEqual(ev.created_at, datetime(2026, 12, 20))
         finally:
-            types.pop('datetime', None)
+            types['datetime'] = orig_dt
             types.pop('custom_tag', None)
             registered_transformation.pop('strip_str', None)
 
@@ -382,10 +383,10 @@ class TestClassAdaptor(unittest.TestCase):
             ClassAdaptor(BadUnion)
 
         with self.assertRaises(TypeError):
-            class BadBool:
-                flag: bool
+            class BadComplex:
+                flag: complex
 
-            ClassAdaptor(BadBool)
+            ClassAdaptor(BadComplex)
 
         registered_transformation['upper_city'] = lambda s: s.upper()
         try:
@@ -812,8 +813,8 @@ class TestClassAdaptor(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     ClassAdaptor(bad_root)
 
-        # Same non-plain types rejected as nested annotations
-        for bad_ann in (Any, type, object, Exception, decimal.Decimal, pathlib.Path, Color, PointNT, UserTD, RenderProto, bytes, tuple, set):
+        # Same non-plain unsupported types rejected as nested annotations
+        for bad_ann in (Any, type, object, Exception, complex, PointNT, UserTD, RenderProto):
             with self.subTest(bad_ann=repr(bad_ann)):
                 with self.assertRaises(TypeError):
                     class BadNestedAnn:
@@ -921,6 +922,7 @@ class TestClassAdaptor(unittest.TestCase):
                 raise Invalid(f'key: "{key}" not bool')
             return val
 
+        orig_bool = types['bool']
         types['bool'] = strict_bool
         types['rounded'] = RoundingValidator()
         types['multiplied'] = functools.partial(mult_validator, True)
@@ -940,16 +942,16 @@ class TestClassAdaptor(unittest.TestCase):
             with self.assertRaises(Invalid):
                 ext_ad.validate({'active': 1, 'price': 1.0, 'score': 1})
         finally:
-            types.pop('bool', None)
+            types['bool'] = orig_bool
             types.pop('rounded', None)
             types.pop('multiplied', None)
 
-        # After unregistering 'bool', bool annotation is rejected again
+        # Unregistered non-schema builtin type (complex) is still rejected
         with self.assertRaises(TypeError):
-            class UnregisteredBool:
-                active: bool
+            class UnsupportedComplexField:
+                active: complex
 
-            ClassAdaptor(UnregisteredBool)
+            ClassAdaptor(UnsupportedComplexField)
 
         # 3. Forbidden constraint keys ('type', 'val', 'key', 'self', 'dict', 'list', 'aso_array', and 'nested' on non-scalar-list)
         for bad_cdict in (
