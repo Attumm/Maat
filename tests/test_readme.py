@@ -844,6 +844,18 @@ class TestReadmeExamples(unittest.TestCase):
         ):
             maat.scale(encrypted_record, strict_jane_schema)
 
+    def test_startup_cost_benchmark_tables_in_readme(self):
+        with open(README_PATH, 'r', encoding='utf-8') as fh:
+            readme_content = fh.read()
+        self.assertIn('### Startup Cost and One-Shot Process Benchmark', readme_content)
+        self.assertIn('benchmarks/startup_cost.py', readme_content)
+        self.assertIn('Python 3.12', readme_content)
+        self.assertIn('PyPy 3.11', readme_content)
+        self.assertIn('maat_dict', readme_content)
+        self.assertIn('maat_class', readme_content)
+        self.assertIn('maat_pydantic', readme_content)
+        self.assertIn('pydantic_v2', readme_content)
+
 
 if __name__ == '__main__':
     unittest.main()
