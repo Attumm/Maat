@@ -563,6 +563,31 @@ class ValidatorTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             _ = float_validation(val=expected, cast=True)
 
+    def test_int_and_float_max_amount_error_message(self):
+        with self.assertRaisesRegex(
+            Invalid,
+            'key: "age" contains invalid item "20": integer is more then 10',
+        ):
+            _ = int_validation(val=20, key='age', max_amount=10)
+
+        with self.assertRaisesRegex(
+            Invalid,
+            'key: "age" contains invalid item "20": integer is more then 10',
+        ):
+            _ = validate({'age': 20}, {'age': {'type': 'int', 'max_amount': 10}})
+
+        with self.assertRaisesRegex(
+            Invalid,
+            r'key: "score" contains invalid item "20\.5": float is more then 10\.5',
+        ):
+            _ = float_validation(val=20.5, key='score', max_amount=10.5)
+
+        with self.assertRaisesRegex(
+            Invalid,
+            r'key: "score" contains invalid item "20\.5": float is more then 10\.5',
+        ):
+            _ = validate({'score': 20.5}, {'score': {'type': 'float', 'max_amount': 10.5}})
+
     def test_list_validation_invalid_val_test(self):
         non_list_types = ['str', 2, {}, tuple(), float()]
         for item in non_list_types:
@@ -634,6 +659,24 @@ class ValidatorTests(unittest.TestCase):
         for item in none_uuids:
             with self.assertRaises(Invalid):
                 _ = uuid_validation(val=item)
+
+    def test_uuid_validation_rejects_non_v4_uuids(self):
+        non_v4_uuids = [
+            '00000000-0000-0000-0000-000000000000',
+            str(uuid.uuid1()),
+            str(uuid.uuid3(uuid.NAMESPACE_DNS, 'example.com')),
+            str(uuid.uuid5(uuid.NAMESPACE_DNS, 'example.com')),
+            'c9bf9e57-1685-4c89-0afb-ff5af830be8a',
+            uuid.UUID('00000000-0000-0000-0000-000000000000'),
+            uuid.uuid1(),
+            uuid.uuid3(uuid.NAMESPACE_DNS, 'example.com'),
+            uuid.uuid5(uuid.NAMESPACE_DNS, 'example.com'),
+        ]
+        for item in non_v4_uuids:
+            with self.assertRaisesRegex(Invalid, 'invalid UUID4'):
+                _ = uuid_validation(val=item, key='id')
+            with self.assertRaisesRegex(Invalid, 'invalid UUID4'):
+                _ = validate({'id': item}, {'id': {'type': 'uuid'}})
 
 class ValidatorWrongInputTests(unittest.TestCase):
     def setUp(self):
