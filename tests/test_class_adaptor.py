@@ -241,6 +241,7 @@ class TestClassAdaptor(unittest.TestCase):
             except Exception:
                 raise Invalid(f'key: "{key}" invalid datetime')
 
+        orig_dt = types['datetime']
         types['datetime'] = parse_iso_dt
         types['custom_tag'] = lambda val, key=None, prefix='', **kw: f'{prefix}{val}'
         registered_transformation['strip_str'] = lambda s: s.strip()
@@ -261,7 +262,7 @@ class TestClassAdaptor(unittest.TestCase):
             self.assertEqual(ev.title, 'Launch')
             self.assertEqual(ev.created_at, datetime(2026, 12, 20))
         finally:
-            types.pop('datetime', None)
+            types['datetime'] = orig_dt
             types.pop('custom_tag', None)
             registered_transformation.pop('strip_str', None)
 
@@ -307,14 +308,21 @@ class TestClassAdaptor(unittest.TestCase):
 
                     ClassAdaptor(BadListModel)
 
-        # 2. Dict[str, int] / Dict[int, Address] / Dict[int, Any] must raise TypeError (only dict / Dict / Dict[str, Any] / Dict[str, NestedClass] allowed)
-        for bad_dict_tp in (Dict[str, int], Dict[int, Address], Dict[int, Any], Dict[str, Optional[Address]]):
+        # 2. Dict[int, Address] / Dict[int, Any] / Dict[str, Optional[Address]] must raise TypeError, while Dict[str, int] scalar maps are supported
+        for bad_dict_tp in (Dict[int, Address], Dict[int, Any], Dict[str, Optional[Address]]):
             with self.subTest(bad_dict_tp=bad_dict_tp):
                 with self.assertRaises(TypeError):
                     class BadDictModel:
                         d: bad_dict_tp
 
                     ClassAdaptor(BadDictModel)
+
+        class ScalarMapModel:
+            scores: Dict[str, int]
+
+        self.assertEqual(ClassAdaptor(ScalarMapModel).validate({'scores': {'alice': 10}}), {'scores': {'alice': 10}})
+        with self.assertRaises(Invalid):
+            ClassAdaptor(ScalarMapModel).validate({'scores': {'alice': 'bad'}})
 
         # Valid bare dict / Dict / Dict[str, Any] are accepted
         class ValidBareDicts:
@@ -329,17 +337,17 @@ class TestClassAdaptor(unittest.TestCase):
         self.assertEqual(valid_ad.counter_dict['c'], {'type': 'dict', 'optional': True})
         self.assertEqual(valid_ad.counter_dict['raw_list'], {'type': 'list', 'optional': True})
 
-        # 3. aso_array (Dict[str, NestedClass]) must reject nested classes with transforms (maat.scale calls validate on aso_array)
+        # 3. aso_array (Dict[str, NestedClass]) supports nested classes with transforms in scale_class / to_instance
         registered_transformation['upper_city'] = lambda s: s.upper()
         try:
             class TransformedCity:
                 city: str = {'transform': 'upper_city'}
 
-            with self.assertRaises(TypeError):
-                class BadAsoTransform:
-                    by_code: Dict[str, TransformedCity]
+            class AsoTransformBox:
+                by_code: Dict[str, TransformedCity]
 
-                ClassAdaptor(BadAsoTransform)
+            inst_aso = ClassAdaptor(AsoTransformBox).to_instance({'by_code': {'nl': {'city': 'amsterdam'}}})
+            self.assertEqual(inst_aso.by_code['nl'].city, 'AMSTERDAM')
         finally:
             registered_transformation.pop('upper_city', None)
 
@@ -375,17 +383,25 @@ class TestClassAdaptor(unittest.TestCase):
         self.assertEqual(inst.x, 5)
 
     def test_unsupported_annotations_and_nested_transforms_unwrapping(self):
+        class ScalarUnionModel:
+            x: Union[int, str]
+
+        self.assertEqual(ClassAdaptor(ScalarUnionModel).validate({'x': 7}), {'x': 7})
+        self.assertEqual(ClassAdaptor(ScalarUnionModel).validate({'x': 'ok'}), {'x': 'ok'})
+        with self.assertRaises(Invalid):
+            ClassAdaptor(ScalarUnionModel).validate({'x': 1.5})
+
         with self.assertRaises(TypeError):
-            class BadUnion:
-                x: Union[int, str]
+            class BadNestedUnion:
+                x: Union[Address, int]
 
-            ClassAdaptor(BadUnion)
+            ClassAdaptor(BadNestedUnion)
 
         with self.assertRaises(TypeError):
-            class BadBool:
-                flag: bool
+            class BadComplex:
+                flag: complex
 
-            ClassAdaptor(BadBool)
+            ClassAdaptor(BadComplex)
 
         registered_transformation['upper_city'] = lambda s: s.upper()
         try:
@@ -812,8 +828,8 @@ class TestClassAdaptor(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     ClassAdaptor(bad_root)
 
-        # Same non-plain types rejected as nested annotations
-        for bad_ann in (Any, type, object, Exception, decimal.Decimal, pathlib.Path, Color, PointNT, UserTD, RenderProto, bytes, tuple, set):
+        # Same non-plain unsupported types rejected as nested annotations
+        for bad_ann in (Any, type, object, Exception, complex, PointNT, UserTD, RenderProto):
             with self.subTest(bad_ann=repr(bad_ann)):
                 with self.assertRaises(TypeError):
                     class BadNestedAnn:
@@ -921,6 +937,7 @@ class TestClassAdaptor(unittest.TestCase):
                 raise Invalid(f'key: "{key}" not bool')
             return val
 
+        orig_bool = types['bool']
         types['bool'] = strict_bool
         types['rounded'] = RoundingValidator()
         types['multiplied'] = functools.partial(mult_validator, True)
@@ -940,16 +957,16 @@ class TestClassAdaptor(unittest.TestCase):
             with self.assertRaises(Invalid):
                 ext_ad.validate({'active': 1, 'price': 1.0, 'score': 1})
         finally:
-            types.pop('bool', None)
+            types['bool'] = orig_bool
             types.pop('rounded', None)
             types.pop('multiplied', None)
 
-        # After unregistering 'bool', bool annotation is rejected again
+        # Unregistered non-schema builtin type (complex) is still rejected
         with self.assertRaises(TypeError):
-            class UnregisteredBool:
-                active: bool
+            class UnsupportedComplexField:
+                active: complex
 
-            ClassAdaptor(UnregisteredBool)
+            ClassAdaptor(UnsupportedComplexField)
 
         # 3. Forbidden constraint keys ('type', 'val', 'key', 'self', 'dict', 'list', 'aso_array', and 'nested' on non-scalar-list)
         for bad_cdict in (

@@ -1,14 +1,18 @@
 import dataclasses
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 import enum
 import inspect
+from ipaddress import IPv4Address, IPv6Address
+from pathlib import Path, PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 import sys
 import types as _py_types
-from typing import Any, ClassVar, Dict, ForwardRef, Generic, Optional, Type, TypeVar, Union, get_args, get_origin, get_type_hints
+from typing import Any, ClassVar, Dict, ForwardRef, Generic, Literal, Optional, Tuple, Type, TypeVar, Union, get_args, get_origin, get_type_hints
 from uuid import UUID
 import weakref
 
 from ..maat import scale as _scale, validate as _validate
-from ..validations import types as _maat_types
+from ..validations import Email, HttpUrl, Url, types as _maat_types
 
 T = TypeVar('T')
 
@@ -16,13 +20,25 @@ _NONE_TYPE = type(None)
 _HEAPTYPE_FLAG = 1 << 9
 _KW_ONLY = getattr(dataclasses, 'KW_ONLY', None)
 _UNION_ORIGINS = (Union, getattr(_py_types, 'UnionType', Union))
-_TYPE_NAMES = {int: 'int', str: 'str', float: 'float', UUID: 'uuid', list: 'list', dict: 'dict'}
-_BUILTIN_NON_LIST_TYPES = {'int', 'str', 'float', 'uuid', 'dict'}
-_CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array'}
+_TYPE_NAMES = {
+    int: 'int', str: 'str', float: 'float', bool: 'bool', bytes: 'bytes', UUID: 'uuid',
+    Decimal: 'decimal', datetime: 'datetime', date: 'date', time: 'time', timedelta: 'timedelta',
+    Path: 'path', PurePath: 'path', PosixPath: 'path', WindowsPath: 'path', PurePosixPath: 'path', PureWindowsPath: 'path',
+    IPv4Address: 'ipv4', IPv6Address: 'ipv6', Email: 'email', Url: 'url', HttpUrl: 'url',
+    list: 'list', dict: 'dict', set: 'set', frozenset: 'frozenset', tuple: 'tuple',
+}
+_BUILTIN_NON_LIST_TYPES = {
+    'int', 'str', 'float', 'bool', 'bytes', 'uuid', 'decimal', 'datetime', 'date', 'time', 'timedelta',
+    'enum', 'set', 'frozenset', 'tuple', 'union', 'email', 'url', 'ip', 'ipv4', 'ipv6', 'path', 'dict',
+}
+_CONTAINER_TYPES = {'list', 'dict', 'list_dicts', 'aso_array', 'set', 'frozenset', 'tuple'}
 _TRANSFORM_KEYS = {'pre_transform', 'transform'}
 _CONSTRAINTS_CACHE = '__maat_constraints__'
 
-_NON_SCHEMA_BASES = (dict, list, tuple, set, frozenset, bytes, str, int, float, BaseException, enum.Enum)
+_NON_SCHEMA_BASES = (
+    dict, list, tuple, set, frozenset, bytes, str, int, float, BaseException, enum.Enum,
+    Decimal, date, time, timedelta, PurePath, IPv4Address, IPv6Address,
+)
 _NON_PLAIN_INSTANCES = (
     type, _py_types.FunctionType, _py_types.BuiltinFunctionType,
     _py_types.MethodType, _py_types.ModuleType, BaseException,
@@ -36,7 +52,7 @@ _FIELD_OPTION_KEYS = {
     'optional', 'nullable', 'default', 'empty_list',
     'transform', 'pre_transform', 'skip_failed', 'list_dicts',
 }
-_VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'choices', 'cast', 'key_regex'}
+_VALIDATOR_KWARGS = {'min_amount', 'max_amount', 'min_length', 'max_length', 'regex', 'full_regex', 'choices', 'cast', 'key_regex', 'keys', 'values', 'any_of'}
 _BASE_CONSTRAINT_KEYS = _FIELD_OPTION_KEYS | _VALIDATOR_KWARGS
 
 _CACHE: 'weakref.WeakKeyDictionary[type, ClassAdaptor[Any]]' = weakref.WeakKeyDictionary()
@@ -64,25 +80,14 @@ _DELETED_DEFAULT = _DeletedDefault()
 
 
 def _copy_tree(root, materialize=False):
+    if materialize and isinstance(root, _FactorySentinel):
+        return root.factory()
     if isinstance(root, dict):
-        out = {}
-        stack = [(root, out)]
-        while stack:
-            src, dst = stack.pop()
-            for k, v in src.items():
-                if materialize and isinstance(v, _FactorySentinel):
-                    v = v.factory()
-                if isinstance(v, dict):
-                    child = {}
-                    dst[k] = child
-                    stack.append((v, child))
-                elif isinstance(v, list):
-                    dst[k] = [_copy_tree(x, materialize) for x in v]
-                else:
-                    dst[k] = v
-        return out
+        return {k: _copy_tree(v, materialize) for k, v in root.items()}
     if isinstance(root, list):
         return [_copy_tree(x, materialize) for x in root]
+    if isinstance(root, set):
+        return {_copy_tree(x, materialize) for x in root}
     return root
 
 
@@ -243,6 +248,9 @@ def _compile_dict_type(args, module_name, frames_box):
         val_tp = _resolve_ref(args[1], module_name, frames_box)
         if _is_nested_class(val_tp):
             return {'type': 'aso_array'}, ('aso', val_tp)
+        val_spec, val_ref = _compile_field_type(args[1], module_name, frames_box)
+        if val_ref is None and 'nested' not in val_spec:
+            return {'type': 'dict', 'keys': {'type': 'str'}, 'values': val_spec}, None
     raise TypeError(f'Unsupported parameterized dict annotation in Maat: dict[{args!r}]')
 
 
@@ -255,30 +263,88 @@ def _compile_field_type(tp, module_name, frames_box):
     return spec, ref_info
 
 
-def _compile_core_type(tp, module_name, frames_box):
-    if isinstance(tp, str):
-        return {'type': tp}, None
-    origin = get_origin(tp)
-    if origin in _UNION_ORIGINS:
-        raw_args = get_args(tp)
-        non_none = [a for a in raw_args if a is not _NONE_TYPE]
-        if len(non_none) != 1 or len(non_none) == len(raw_args):
-            raise TypeError(f'Only Optional[T] / T | None unions are supported, got {tp!r}')
+def _compile_set_type(origin, args, module_name, frames_box):
+    tp_name = 'frozenset' if origin is frozenset else 'set'
+    if not args or isinstance(args[0], TypeVar):
+        return {'type': tp_name}, None
+    inner_spec, inner_ref = _compile_field_type(args[0], module_name, frames_box)
+    if inner_ref is not None or inner_spec['type'] in _CONTAINER_TYPES:
+        raise TypeError(f'Unsupported nested {tp_name} element type in Maat: {args[0]!r}')
+    return {'type': tp_name, 'items': inner_spec}, None
+
+
+def _compile_tuple_type(tp, args, module_name, frames_box):
+    if tp is not Tuple and (args == ((),) or (not args and getattr(tp, '__args__', None) == ())):
+        return {'type': 'tuple', 'max_amount': 0}, None
+    if not args or all(isinstance(a, TypeVar) for a in args):
+        return {'type': 'tuple'}, None
+    if len(args) == 2 and args[1] is Ellipsis:
+        inner_spec, inner_ref = _compile_field_type(args[0], module_name, frames_box)
+        if inner_ref is not None or 'nested' in inner_spec:
+            raise TypeError(f'Unsupported nested tuple element type in Maat: {args[0]!r}')
+        return {'type': 'tuple', 'items': inner_spec}, None
+    pos_specs = []
+    for a in args:
+        sp, rinfo = _compile_field_type(a, module_name, frames_box)
+        if rinfo is not None or 'nested' in sp:
+            raise TypeError(f'Unsupported nested tuple element type in Maat: {a!r}')
+        pos_specs.append(sp)
+    return {'type': 'tuple', 'items': tuple(pos_specs)}, None
+
+
+def _compile_union_type(tp, module_name, frames_box):
+    raw_args = get_args(tp)
+    non_none = [a for a in raw_args if a is not _NONE_TYPE]
+    has_none = len(non_none) < len(raw_args)
+    if len(non_none) == 1:
         spec, ref_info = _compile_field_type(non_none[0], module_name, frames_box)
-        spec['nullable'] = True
+        if has_none:
+            spec['nullable'] = True
         return spec, ref_info
+    branches = []
+    for a in non_none:
+        bspec, bref = _compile_field_type(a, module_name, frames_box)
+        if bref is not None or 'nested' in bspec:
+            raise TypeError(f'Unsupported nested class or container in Union: {tp!r}')
+        branches.append(bspec)
+    out_spec = {'type': 'union', 'any_of': tuple(branches)}
+    if has_none:
+        out_spec['nullable'] = True
+    return out_spec, None
+
+
+def _compile_origin_type(origin, tp, module_name, frames_box):
+    if origin is Literal:
+        return {'type': 'enum', 'choices': tuple(get_args(tp))}, None
+    if origin in _UNION_ORIGINS:
+        return _compile_union_type(tp, module_name, frames_box)
     if origin is list:
         return _compile_list_type(get_args(tp), module_name, frames_box)
     if origin is dict:
         return _compile_dict_type(get_args(tp), module_name, frames_box)
+    if origin in (set, frozenset):
+        return _compile_set_type(origin, get_args(tp), module_name, frames_box)
+    if origin is tuple:
+        return _compile_tuple_type(tp, get_args(tp), module_name, frames_box)
+    return None
+
+
+def _compile_core_type(tp, module_name, frames_box):
+    if isinstance(tp, str):
+        return {'type': tp}, None
+    by_origin = _compile_origin_type(get_origin(tp), tp, module_name, frames_box)
+    if by_origin is not None:
+        return by_origin
+    if tp is Url:
+        return {'type': 'url', 'schemes': '*'}, None
     if tp in _TYPE_NAMES:
         return {'type': _TYPE_NAMES[tp]}, None
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return {'type': 'enum', 'enum_cls': tp}, None
     if isinstance(tp, type) and tp.__name__ in _maat_types:
         return {'type': tp.__name__}, None
     if _is_nested_class(tp):
         return {'type': 'dict'}, ('single', tp)
-    if tp is bool:
-        raise TypeError("Unsupported field annotation: <class 'bool'> (register maat.types['bool'] to enable bool)")
     raise TypeError(f'Unsupported field annotation: {tp!r}')
 
 
@@ -296,6 +362,8 @@ def _parse_dc_field(dc_field):
             def_val = {}
         elif dc_field.default_factory is list:
             def_val = []
+        elif dc_field.default_factory is set:
+            def_val = set()
         else:
             def_val = _FactorySentinel(dc_field.default_factory)
     return (cdict, has_def, def_val)
@@ -410,7 +478,7 @@ def _commit_base(base, base_to_cache, declared_names):
     own = base.__dict__
     ancestors = [a for a in base.__mro__[1:] if a is not object]
     for name in set(declared_names) | set(base_to_cache):
-        if name in own and isinstance(own[name], list):
+        if name in own and isinstance(own[name], (list, set)):
             setattr(base, name, _MutableDefaultDescriptor(own[name]))
         elif name not in own and any(
             name in a.__dict__ and not isinstance(a.__dict__[name], (_DeletedDefault, _py_types.MemberDescriptorType))
@@ -466,8 +534,6 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
         if ref_info is not None:
             kind, sub_cls = ref_info
             sub_ad = adaptors[sub_cls]
-            if kind == 'aso' and sub_ad._has_transforms:
-                raise TypeError(f'Transforms are not supported inside Dict[str, {sub_cls.__name__}] (aso_array)')
             sub_cd = sub_ad.counter_dict
             spec['nested'] = _copy_tree(sub_cd) if id(sub_cd) in used_nested_dicts else sub_cd
             used_nested_dicts.add(id(sub_cd))
@@ -475,7 +541,7 @@ def _finalize_adaptor(target, cls, compiled_fields, adaptors, used_nested_dicts)
             has_transforms = has_transforms or sub_ad._has_transforms
             has_mut_defaults = has_mut_defaults or sub_ad._has_mutable_defaults
         _merge_field_val_info(spec, val_info)
-        if 'default' in spec and isinstance(spec['default'], (dict, list, _FactorySentinel)):
+        if 'default' in spec and isinstance(spec['default'], (dict, list, set, _FactorySentinel)):
             mut_defaults.append((name, spec['default']))
             has_mut_defaults = True
         has_transforms = has_transforms or bool(_TRANSFORM_KEYS & spec.keys())
@@ -566,7 +632,25 @@ def _unwrap_field(cur, key, kind, sub_nested, stack):
         cur[key] = {k: _unwrap_dict(v, sub_nested, stack) for k, v in val.items()}
 
 
-def _build_adaptor_graph(adaptor_cls, cls, frames_box):
+def _hydrate_with_post_init(ad, d):
+    for key, kind, sub in ad._nested:
+        val = d.get(key)
+        if val is None:
+            continue
+        if kind == 'single':
+            d[key] = _hydrate_with_post_init(sub, val)
+        elif kind == 'list' and isinstance(val, list):
+            d[key] = [_hydrate_with_post_init(sub, item) for item in val]
+        elif kind == 'aso' and isinstance(val, dict):
+            d[key] = {k: _hydrate_with_post_init(sub, v) for k, v in val.items()}
+    inst = _bind_instance_data(ad._cls_ref(), ad._is_slotted, d)
+    post_fn = getattr(inst, '__post_init__', None)
+    if post_fn is not None:
+        post_fn()
+    return inst
+
+
+def _build_adaptor_graph(adaptor_cls, cls, frames_box, mutate_class=True, call_post_init=False):
     root_target = object.__new__(adaptor_cls)
     adaptors, parsed, visiting, plans = {}, {}, set(), []
     used_nested_dicts = set()
@@ -583,29 +667,42 @@ def _build_adaptor_graph(adaptor_cls, cls, frames_box):
         else:
             visiting.discard(cur_cls)
             target = root_target if cur_cls is cls else object.__new__(ClassAdaptor)
-            adaptors[cur_cls] = _finalize_adaptor(target, cur_cls, parsed[cur_cls], adaptors, used_nested_dicts)
+            fin = _finalize_adaptor(target, cur_cls, parsed[cur_cls], adaptors, used_nested_dicts)
+            fin._call_post_init = call_post_init
+            adaptors[cur_cls] = fin
 
-    for plan in plans:
-        for base, base_to_cache, declared_names in plan:
-            _commit_base(base, base_to_cache, declared_names)
-
-    for compiled_cls, compiled_ad in adaptors.items():
-        if type(compiled_ad) is ClassAdaptor:
-            _CACHE[compiled_cls] = compiled_ad
+    if mutate_class:
+        for plan in plans:
+            for base, base_to_cache, declared_names in plan:
+                _commit_base(base, base_to_cache, declared_names)
+        if not call_post_init:
+            for compiled_cls, compiled_ad in adaptors.items():
+                if type(compiled_ad) is ClassAdaptor:
+                    _CACHE[compiled_cls] = compiled_ad
     return root_target
 
 
 class ClassAdaptor(Generic[T]):
-    def __new__(adaptor_cls, cls: Type[T]) -> 'ClassAdaptor[T]':
-        if adaptor_cls is ClassAdaptor:
+    counter_dict: Dict[str, Any]
+    _cls_ref: Any
+    _is_slotted: bool
+    _nested: Tuple[Any, ...]
+    _mutable_defaults: Tuple[Any, ...]
+    _has_mutable_defaults: bool
+    _has_transforms: bool
+    _call_post_init: bool
+    _runner: Any
+
+    def __new__(adaptor_cls, cls: Type[T], *, mutate_class: bool = True, call_post_init: bool = False) -> 'ClassAdaptor[T]':
+        if adaptor_cls is ClassAdaptor and mutate_class and not call_post_init:
             try:
                 cached = _CACHE.get(cls)
             except TypeError:
                 cached = None
             if cached is not None:
                 return cached
-        frames_box = []
-        return _build_adaptor_graph(adaptor_cls, cls, frames_box)
+        frames_box: list = []
+        return _build_adaptor_graph(adaptor_cls, cls, frames_box, mutate_class=mutate_class, call_post_init=call_post_init)
 
     cls = property(lambda s: s._cls_ref())  # type: ignore[assignment]
 
@@ -634,7 +731,7 @@ class ClassAdaptor(Generic[T]):
                     _hydrate_field(cur, key, kind, sub, stack)
         return _bind_instance_data(self._cls_ref(), self._is_slotted, validated)
 
-    def to_instance(self, data: Any, handle_all_errors: bool = False) -> T:
+    def to_instance(self, data: Any, handle_all_errors: bool = False, *, call_post_init: Optional[bool] = None) -> T:
         out = self._runner(
             data if type(data) is dict else self.to_dict(data),
             self.counter_dict,
@@ -642,7 +739,8 @@ class ClassAdaptor(Generic[T]):
         )
         if self._has_mutable_defaults:
             _detach_mutable_defaults(self, out)
-        return self._hydrate(out)
+        use_post = self._call_post_init if call_post_init is None else call_post_init
+        return _hydrate_with_post_init(self, out) if use_post else self._hydrate(out)
 
     __call__ = to_instance
 
@@ -684,8 +782,8 @@ def scale_class(data: Any, cls: Type[Any], handle_all_errors: bool = False) -> D
     return _get_adaptor(cls).scale(data, handle_all_errors=handle_all_errors)
 
 
-def to_instance(data: Any, cls: Type[T], handle_all_errors: bool = False) -> T:
-    return _get_adaptor(cls).to_instance(data, handle_all_errors=handle_all_errors)
+def to_instance(data: Any, cls: Type[T], handle_all_errors: bool = False, *, call_post_init: bool = False) -> T:
+    return _get_adaptor(cls).to_instance(data, handle_all_errors=handle_all_errors, call_post_init=call_post_init)
 
 
 def to_dict(obj: Any, cls: Optional[Type[Any]] = None) -> Dict[str, Any]:

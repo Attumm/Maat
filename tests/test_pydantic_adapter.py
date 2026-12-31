@@ -1135,6 +1135,116 @@ class TestPydanticAdapter(unittest.TestCase):
             registered_transformation.pop('strip_s', None)
             registered_transformation.pop('reject_row', None)
 
+    def test_lazy_adaptor_imports_clean_types_and_opt_in_meta_path(self):
+        import os
+        import subprocess
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ, PYTHONPATH=repo_root)
+
+        # 1. Core `from maat import validate, types` must NOT load adaptors or install sys.meta_path hooks
+        probe_core = (
+            "import json, sys; from maat import validate, types, EmailStr, AnyUrl; "
+            "assert validate({'x': 1}, {'x': {'type': 'int'}}) == {'x': 1}; "
+            "print(json.dumps({"
+            "'adaptors_loaded': 'maat.adaptors' in sys.modules, "
+            "'classes_loaded': 'maat.adaptors.classes' in sys.modules, "
+            "'pydantic_loaded': 'maat.adaptors.pydantic' in sys.modules, "
+            "'pyd_keys': [k for k in types if str(k).startswith('__pyd_')], "
+            "'hooks': [type(f).__name__ for f in sys.meta_path if 'Pydantic' in type(f).__name__], "
+            "'aliases_ok': issubclass(EmailStr, str) and issubclass(AnyUrl, str)"
+            "}))"
+        )
+        res_core = json.loads(subprocess.check_output([sys.executable, '-c', probe_core], env=env, text=True))
+        self.assertFalse(res_core['adaptors_loaded'])
+        self.assertFalse(res_core['classes_loaded'])
+        self.assertFalse(res_core['pydantic_loaded'])
+        self.assertEqual(res_core['pyd_keys'], [])
+        self.assertEqual(res_core['hooks'], [])
+        self.assertTrue(res_core['aliases_ok'])
+
+        # 2. `from maat import ClassAdaptor` loads classes adaptor only, NOT pydantic adaptor
+        probe_cls = (
+            "import json, sys; from maat import ClassAdaptor, types; "
+            "print(json.dumps({"
+            "'classes_loaded': 'maat.adaptors.classes' in sys.modules, "
+            "'pydantic_loaded': 'maat.adaptors.pydantic' in sys.modules, "
+            "'pyd_keys': [k for k in types if str(k).startswith('__pyd_')]"
+            "}))"
+        )
+        res_cls = json.loads(subprocess.check_output([sys.executable, '-c', probe_cls], env=env, text=True))
+        self.assertTrue(res_cls['classes_loaded'])
+        self.assertFalse(res_cls['pydantic_loaded'])
+        self.assertEqual(res_cls['pyd_keys'], [])
+
+        # 3. Even after `from maat import BaseModel` + model validation, maat.types has 0 __pyd_*__ keys
+        probe_pyd = (
+            "import json\nfrom maat import BaseModel, types\n"
+            "class M(BaseModel):\n    x: int\n"
+            "assert M(x='7').x == 7\n"
+            "print(json.dumps({"
+            "'pyd_keys': [k for k in types if str(k).startswith('__pyd_')]"
+            "}))"
+        )
+        res_pyd = json.loads(subprocess.check_output([sys.executable, '-c', probe_pyd], env=env, text=True))
+        self.assertEqual(res_pyd['pyd_keys'], [])
+
+        # 4. PEP 562 __dir__ and AttributeError on both `maat` and `maat.adaptors`
+        import maat as maat_mod
+        import maat.adaptors as adaptors_mod
+        self.assertIn('BaseModel', dir(maat_mod))
+        self.assertIn('ClassAdaptor', dir(maat_mod))
+        self.assertIn('install_pydantic_bridge', dir(maat_mod))
+        self.assertIn('BaseModel', dir(adaptors_mod))
+        self.assertIn('ClassAdaptor', dir(adaptors_mod))
+        with self.assertRaises(AttributeError):
+            _ = maat_mod.__getattr__('no_such_export_xyz')
+        with self.assertRaises(AttributeError):
+            _ = adaptors_mod.__getattr__('no_such_export_xyz')
+
+        # 5. Strict override on already-typed temporal/UUID instances exercises slow-path identity guards
+        class TemporalStrictModel(BaseModel):
+            dt: datetime
+            d: date
+            t: time
+            td: timedelta
+            u: UUID
+
+        u_val = UUID('12345678-1234-5678-1234-567812345678')
+        tsm = TemporalStrictModel.model_validate(
+            {'dt': datetime(2026, 1, 2, 3, 4), 'd': date(2026, 1, 2), 't': time(3, 4), 'td': timedelta(seconds=5), 'u': u_val},
+            strict=True,
+        )
+        self.assertEqual(tsm.u, u_val)
+
+    def test_error_collection_module_lazy_extraction(self):
+        import os
+        import subprocess
+        import maat.maat as maat_core
+        from maat.error_collection import collect_all_errors as ec_collect, scale_all_errors, validate_all_errors
+
+        self.assertFalse(hasattr(maat_core, '_run_all_dict'))
+        self.assertFalse(hasattr(maat_core, '_eval_all_list'))
+        self.assertIs(collect_all_errors, ec_collect)
+        self.assertEqual(validate_all_errors({'x': 1}, {'x': {'type': 'int'}}), {'x': 1})
+        self.assertEqual(scale_all_errors({'x': 1}, {'x': {'type': 'int'}}), {'x': 1})
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(os.environ, PYTHONPATH=repo_root)
+        probe = (
+            "import json, sys; from maat import validate, scale; "
+            "assert validate({'x': 1}, {'x': {'type': 'int'}}) == {'x': 1}; "
+            "assert scale({'x': 1}, {'x': {'type': 'int'}}) == {'x': 1}; "
+            "loaded_before = 'maat.error_collection' in sys.modules; "
+            "from maat import collect_all_errors as cae; "
+            "loaded_after = 'maat.error_collection' in sys.modules; "
+            "assert cae({'x': 'bad'}, {'x': {'type': 'int'}})[0]['loc'] == ('x',); "
+            "print(json.dumps({'before': loaded_before, 'after': loaded_after}))"
+        )
+        res = json.loads(subprocess.check_output([sys.executable, '-c', probe], env=env, text=True))
+        self.assertFalse(res['before'])
+        self.assertTrue(res['after'])
+
 
 if __name__ == '__main__':
     unittest.main()

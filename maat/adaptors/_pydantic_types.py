@@ -4,13 +4,18 @@ from datetime import date, datetime, time, timedelta, timezone
 import decimal
 import enum
 import functools
+from ipaddress import IPv4Address, IPv6Address
 import math
+from pathlib import Path, PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 import re
 from typing import Any, Literal, TypeVar, get_args, get_origin
 from uuid import UUID
 
 from ..exceptions import Invalid
-from ..validations import types as _maat_types
+from ..validations import (
+    Email, HttpUrl, Url, _decimal_digits_and_places, _ip_validate,
+    email_item_validation, path_item_validation, types as _maat_types, url_item_validation,
+)
 from .classes import _NONE_TYPE, _UNION_ORIGINS, _FactorySentinel, _is_nested_class, _resolve_ref
 
 _WATERSHED = 20_000_000_000
@@ -35,6 +40,10 @@ _SCALAR_JSON_TYPES = {
     '__pyd_uuid__': {'type': 'string', 'format': 'uuid'}, '__pyd_datetime__': {'type': 'string', 'format': 'date-time'},
     '__pyd_date__': {'type': 'string', 'format': 'date'}, '__pyd_time__': {'type': 'string', 'format': 'time'},
     '__pyd_timedelta__': {'type': 'string', 'format': 'duration'}, '__pyd_decimal__': {'type': 'string'},
+    '__pyd_email__': {'type': 'string', 'format': 'email'},
+    '__pyd_http_url__': {'type': 'string', 'format': 'uri'}, '__pyd_any_url__': {'type': 'string', 'format': 'uri'},
+    '__pyd_ipv4__': {'type': 'string', 'format': 'ipv4'}, '__pyd_ipv6__': {'type': 'string', 'format': 'ipv6'},
+    '__pyd_path__': {'type': 'string', 'format': 'path'},
     '__pyd_none__': {'type': 'null'}, '__pyd_any__': {},
 }
 _CONTAINER_META = {
@@ -44,8 +53,12 @@ _CONTAINER_META = {
 _DIRECT_TYPE_MAP = {
     str: '__pyd_str__', bytes: '__pyd_bytes__', int: '__pyd_int__', float: '__pyd_float__', bool: '__pyd_bool__',
     UUID: '__pyd_uuid__', datetime: '__pyd_datetime__', date: '__pyd_date__', time: '__pyd_time__',
-    timedelta: '__pyd_timedelta__', decimal.Decimal: '__pyd_decimal__', _NONE_TYPE: '__pyd_none__',
-    None: '__pyd_none__', Any: '__pyd_any__', object: '__pyd_any__',
+    timedelta: '__pyd_timedelta__', decimal.Decimal: '__pyd_decimal__',
+    Email: '__pyd_email__', HttpUrl: '__pyd_http_url__', Url: '__pyd_any_url__',
+    IPv4Address: '__pyd_ipv4__', IPv6Address: '__pyd_ipv6__',
+    Path: '__pyd_path__', PurePath: '__pyd_path__', PosixPath: '__pyd_path__',
+    WindowsPath: '__pyd_path__', PurePosixPath: '__pyd_path__', PureWindowsPath: '__pyd_path__',
+    _NONE_TYPE: '__pyd_none__', None: '__pyd_none__', Any: '__pyd_any__', object: '__pyd_any__',
 }
 _EXACT_MATCHERS = {
     '__pyd_int__': lambda v: isinstance(v, int) and not isinstance(v, bool), '__pyd_float__': lambda v: isinstance(v, float),
@@ -53,7 +66,9 @@ _EXACT_MATCHERS = {
     '__pyd_bytes__': lambda v: isinstance(v, bytes), '__pyd_uuid__': lambda v: isinstance(v, UUID),
     '__pyd_datetime__': lambda v: isinstance(v, datetime), '__pyd_date__': lambda v: type(v) is date,
     '__pyd_time__': lambda v: isinstance(v, time), '__pyd_timedelta__': lambda v: isinstance(v, timedelta),
-    '__pyd_decimal__': lambda v: isinstance(v, decimal.Decimal), '__pyd_none__': lambda v: v is None,
+    '__pyd_decimal__': lambda v: isinstance(v, decimal.Decimal),
+    '__pyd_ipv4__': lambda v: isinstance(v, IPv4Address), '__pyd_ipv6__': lambda v: isinstance(v, IPv6Address),
+    '__pyd_path__': lambda v: isinstance(v, PurePath), '__pyd_none__': lambda v: v is None,
 }
 _ORIGIN_LABELS = {list: 'list', set: 'set', frozenset: 'frozenset', tuple: 'tuple', dict: 'dict', _cabc.Sequence: 'list', _cabc.Mapping: 'dict'}
 _SCALAR_UNION_LABELS = {decimal.Decimal: 'decimal', UUID: 'uuid', _NONE_TYPE: 'none', None: 'none'}
@@ -485,6 +500,13 @@ def _coerce_decimal(val, strict, from_json):
 def _pyd_decimal(val, key, item):
     num = _coerce_decimal(val, item.get('strict', False), item.get('from_json', False))
     _check_num_bounds(num, val, item.get('min_amount'), item.get('gt'), item.get('max_amount'), item.get('lt'), item.get('multiple_of'))
+    md, dp = item.get('max_digits'), item.get('decimal_places')
+    if md is not None or dp is not None:
+        int_digits, places = _decimal_digits_and_places(num)
+        if dp is not None and places > dp:
+            raise _PydFieldError('decimal_max_places', f'Decimal input should have no more than {dp} decimal places', val, {'decimal_places': dp})
+        if md is not None and (int_digits + places) > md:
+            raise _PydFieldError('decimal_max_digits', f'Decimal input should have no more than {md} digits in total', val, {'max_digits': md})
     return num
 
 
@@ -530,7 +552,8 @@ def _eval_item_spec(val, spec, strict_override=None, from_json=False, context=No
         return spec['sub_pa']._validate_raw_for_container(val, strict=strict_override, from_json=from_json, context=context)
     if strict_override is None and not from_json and '_fast_eval' in spec:
         return spec['_fast_eval'](val)
-    fn = _maat_types[spec['type']]
+    tp = spec['type']
+    fn = _PYD_VALIDATORS[tp] if tp in _PYD_VALIDATORS else _maat_types[tp]
     eff_spec = {**spec, 'strict': (spec.get('strict', False) if strict_override is None else strict_override), 'strict_override': strict_override, 'from_json': from_json} if (strict_override is not None or from_json) else spec
     return fn(val, None, eff_spec)
 
@@ -680,18 +703,79 @@ def _pyd_any(val, key, item):
     return val
 
 
+_EMAIL_CAST_SPEC = {'type': 'email', 'cast': True}
+_HTTP_URL_CAST_SPEC = {'type': 'url', 'schemes': ('http', 'https'), 'cast': True}
+_ANY_URL_CAST_SPEC = {'type': 'url', 'schemes': '*', 'cast': True}
+_PATH_CAST_SPEC = {'type': 'path', 'cast': True}
+
+
+def _pyd_email(val, key, item):
+    s = _pyd_str(val, key, item)
+    try:
+        return email_item_validation(s, key, _EMAIL_CAST_SPEC)
+    except Invalid as exc:
+        raise _PydFieldError('value_error', 'value is not a valid email address', val) from exc
+
+
+def _pyd_url(val, key, item, url_spec):
+    s = _pyd_str(val, key, item)
+    try:
+        return url_item_validation(s, key, url_spec)
+    except Invalid as exc:
+        raise _PydFieldError('url_parsing', 'Input should be a valid URL', val) from exc
+
+
+def _pyd_http_url(val, key, item):
+    return _pyd_url(val, key, item, _HTTP_URL_CAST_SPEC)
+
+
+def _pyd_any_url(val, key, item):
+    return _pyd_url(val, key, item, _ANY_URL_CAST_SPEC)
+
+
+def _pyd_ip(val, key, item, ver, target_cls, code):
+    if isinstance(val, target_cls):
+        return val
+    if (item.get('strict', False) and not item.get('from_json', False)) or not isinstance(val, (str, IPv4Address, IPv6Address)):
+        raise _PydFieldError(code, f'Input is not a valid IPv{ver} address', val)
+    try:
+        return _ip_validate(val, key, ver, True)
+    except Invalid as exc:
+        raise _PydFieldError(code, f'Input is not a valid IPv{ver} address', val) from exc
+
+
+def _pyd_ipv4(val, key, item):
+    return _pyd_ip(val, key, item, 4, IPv4Address, 'ip_v4_address')
+
+
+def _pyd_ipv6(val, key, item):
+    return _pyd_ip(val, key, item, 6, IPv6Address, 'ip_v6_address')
+
+
+def _pyd_path(val, key, item):
+    if isinstance(val, PurePath):
+        return val
+    if (item.get('strict', False) and not item.get('from_json', False)) or not isinstance(val, str):
+        raise _PydFieldError('path_type', 'Input is not a valid path', val)
+    try:
+        return path_item_validation(val, key, _PATH_CAST_SPEC)
+    except Invalid as exc:
+        raise _PydFieldError('path_type', 'Input is not a valid path', val) from exc
+
+
 _PYD_VALIDATORS = {
     '__pyd_str__': _pyd_str, '__pyd_bytes__': _pyd_bytes, '__pyd_int__': _pyd_int, '__pyd_float__': _pyd_float,
     '__pyd_bool__': _pyd_bool, '__pyd_uuid__': _pyd_uuid, '__pyd_datetime__': _pyd_datetime, '__pyd_date__': _pyd_date,
     '__pyd_time__': _pyd_time, '__pyd_timedelta__': _pyd_timedelta, '__pyd_decimal__': _pyd_decimal,
+    '__pyd_email__': _pyd_email, '__pyd_http_url__': _pyd_http_url, '__pyd_any_url__': _pyd_any_url,
+    '__pyd_ipv4__': _pyd_ipv4, '__pyd_ipv6__': _pyd_ipv6, '__pyd_path__': _pyd_path,
     '__pyd_none__': _pyd_none, '__pyd_literal__': _pyd_literal,
     '__pyd_enum__': _pyd_enum, '__pyd_any__': _pyd_any,
     '__pyd_model__': _pyd_model_box,
     '__pyd_union__': _pyd_union, '__pyd_pos_tuple__': _pyd_pos_tuple, '__pyd_list__': _pyd_list_box, '__pyd_dict__': _pyd_dict_box,
 }
 for _pfn in _PYD_VALIDATORS.values():
-    _pfn.takes_item = True
-_maat_types.update(_PYD_VALIDATORS)
+    setattr(_pfn, 'takes_item', True)
 
 
 def _type_branch_label(tp):
@@ -751,13 +835,19 @@ _FAST_EVAL_BUILDERS = {
     '__pyd_time__': lambda s: (lambda v, _s=s: v if type(v) is time else _pyd_time(v, None, _s)),
     '__pyd_timedelta__': lambda s: (lambda v, _s=s: v if type(v) is timedelta else _pyd_timedelta(v, None, _s)),
     '__pyd_uuid__': lambda s: (lambda v, _s=s: v if type(v) is UUID else _pyd_uuid(v, None, _s)),
+    '__pyd_email__': lambda s: (lambda v, _s=s: _pyd_email(v, None, _s)),
+    '__pyd_http_url__': lambda s: (lambda v, _s=s: _pyd_http_url(v, None, _s)),
+    '__pyd_any_url__': lambda s: (lambda v, _s=s: _pyd_any_url(v, None, _s)),
+    '__pyd_ipv4__': lambda s: (lambda v, _s=s: v if type(v) is IPv4Address else _pyd_ipv4(v, None, _s)),
+    '__pyd_ipv6__': lambda s: (lambda v, _s=s: v if type(v) is IPv6Address else _pyd_ipv6(v, None, _s)),
+    '__pyd_path__': lambda s: (lambda v, _s=s: v if isinstance(v, PurePath) else _pyd_path(v, None, _s)),
     '__pyd_list__': lambda s: (lambda v, _s=s: _pyd_list_box(v, None, _s)),
     '__pyd_dict__': lambda s: (lambda v, _s=s: _pyd_dict_box(v, None, _s)),
 }
 
 
 def _make_fast_eval(spec):
-    if 'sub_pa' not in spec:
+    if 'sub_pa' not in spec and 'pre_transform' not in spec and 'transform' not in spec:
         builder = _FAST_EVAL_BUILDERS.get(spec.get('type'))
         if builder is not None:
             fn = builder(spec)
@@ -835,7 +925,7 @@ def _compile_pyd_container(origin, is_bare, args, mod_name, frames_box, cfg, ada
 def _compile_direct_or_cls(tp, cfg, adapter_factory):
     if tp in _DIRECT_TYPE_MAP:
         spec = {'type': _DIRECT_TYPE_MAP[tp], 'strict': bool(cfg['strict'])}
-        if tp is str and cfg.get('str_strip_whitespace'):
+        if tp in (str, Email, Url, HttpUrl) and cfg.get('str_strip_whitespace'):
             spec['strip_ws'] = True
         if tp is str and cfg.get('coerce_numbers_to_str'):
             spec['coerce_numbers_to_str'] = True
