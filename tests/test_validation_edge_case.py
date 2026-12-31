@@ -52,6 +52,21 @@ class TestInvalidUUID(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, 'key: "id" contains invalid item "foo": invalid UUID4'):
             uuid_validation(val='foo', key='id')
 
+    def test_non_v4_uuids_rejected_with_key_and_value(self):
+        for val in (
+            '00000000-0000-0000-0000-000000000000',
+            str(uuid.uuid1()),
+            str(uuid.uuid3(uuid.NAMESPACE_DNS, 'example.com')),
+            str(uuid.uuid5(uuid.NAMESPACE_DNS, 'example.com')),
+        ):
+            expected_msg = f'key: "id" contains invalid item "{val}": invalid UUID4'
+            with self.assertRaises(Invalid) as ctx:
+                uuid_validation(val=val, key='id')
+            self.assertEqual(str(ctx.exception), expected_msg)
+            with self.assertRaises(Invalid) as ctx_v:
+                maat.validate({'id': val}, {'id': {'type': 'uuid'}})
+            self.assertEqual(str(ctx_v.exception), expected_msg)
+
 
 if __name__ == '__main__':
     unittest.main()
